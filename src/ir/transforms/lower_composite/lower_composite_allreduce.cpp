@@ -102,7 +102,10 @@ ExprPtr LowerTensorAllReduceRule(const CallPtr& call, const std::vector<ExprPtr>
       << "pld.tensor.allreduce lowering received unknown ReduceOp " << op_value;
   const auto reduce_op = static_cast<ReduceOp>(op_value);
 
-  auto core_num = GetRequiredKwarg<int>(call->kwargs_, "core_num", "pld.tensor.allreduce");
+  // The InCore composite is hard-restricted to a single AIV block: the
+  // multi-AIV auto-selection is a HOST builtin feature, so an absent `core_num`
+  // (the DSL's "auto" default from plan 100 Phase A) must still mean 1 here.
+  auto core_num = GetKwargOr<int>(call->kwargs_, "core_num", 1);
   CHECK_SPAN(core_num == 1, span)
       << "pld.tensor.allreduce core_num > 1 is supported only in a HOST orchestrator; an InCore "
          "allreduce is single-block, and placing it in a multi-block pl.spmd launch is rejected";

@@ -27,6 +27,7 @@ import pypto.language as pl
 import pypto.language.distributed as pld
 import pytest
 import torch
+from pypto import ir
 from pypto.ir import DistributedConfig
 from pypto.runtime import RunConfig
 
@@ -169,6 +170,147 @@ def _build_multicore_allreduce_program(
         return outputs
 
     return host_orch
+
+
+def _build_multicore_allreduce_auto_program(
+    n_ranks: int,
+    size: int,
+    signal_stride: int,
+):
+    """Multicore host allreduce WITHOUT an explicit ``core_num`` (plan 100 auto).
+
+    The DSL default is now ``core_num=None`` = auto-select: LowerHostTensorCollectives
+    resolves the SPMD AIV width from (per-rank payload, P). At ``size=32768`` fp32
+    (128 KiB per rank) with a **statically known P=4** (``pl.range(nr)`` instead of
+    ``pl.range(pld.world_size())``) the policy uses the P=4 column, which selects
+    8 blocks at the measured 128 KiB P=4 crossover. The kernel must launch and
+    self-clear 8 signal lanes. Width selection itself is a lowering-time property
+    covered by the UT suite; this ST guards the device path through the
+    no-core_num route (correctness + per-lane self-clearing epilogue).
+
+    280 KiB (the original 70000 fp32 size) exercised the dynamic-domain P=2
+    fallback, but exceeds the 910B2 AIV Vec UB (188 KiB). Shrinking to 128 KiB
+    requires the static-P path to still reach cn8 — the dynamic P=2 column
+    selects cn1 below 256 KiB.
+
+    ``auto_cores`` mirrors the resolved width (8) so the on-device wait loop
+    observes every lane the auto-selected launch is expected to use.
+    """
+    nr = n_ranks
+    sz = size
+    stride = signal_stride
+    auto_cores = 8  # plan-100 policy: 128 KiB >= 128 KiB crossover -> 8 (P=4 column)
+    stage_rows = 8 if size == 1 else 1
+    stage_cols = 1 if size == 1 else ((size + 7) // 8) * 8
+    signal_stage_cols = ((signal_stride + 7) // 8) * 8
+
+    @pl.program
+    class HostTensorAllReduceMulticoreAuto:
+        @pl.function(type=pl.FunctionType.InCore)
+        def publish_step(
+            self,
+            inp: pl.Tensor[[1, sz], pl.FP32],
+            data: pl.InOut[pld.DistributedTensor[[1, sz], pl.FP32]],
+            signal: pl.InOut[pld.DistributedTensor[[nr, stride], pl.INT32]],
+        ) -> pld.DistributedTensor[[1, sz], pl.FP32]:
+            local = pl.load(
+                inp,
+                [0, 0],
+                [stage_rows, stage_cols],
+                valid_shape=[1, sz],
+            )
+            return pl.store(local, [0, 0], data)
+
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def publish_orch(
+            self,
+            inp: pl.Tensor[[1, sz], pl.FP32],
+            data: pl.InOut[pld.DistributedTensor[[1, sz], pl.FP32]],
+            signal: pl.InOut[pld.DistributedTensor[[nr, stride], pl.INT32]],
+        ) -> pld.DistributedTensor[[1, sz], pl.FP32]:
+            return self.publish_step(inp, data, signal)
+
+        @pl.function(type=pl.FunctionType.InCore)
+        def consume_step(
+            self,
+            data: pld.DistributedTensor[[1, sz], pl.FP32],
+            signal: pld.DistributedTensor[[nr, stride], pl.INT32],
+            out: pl.Out[pl.Tensor[[1, sz], pl.FP32]],
+            signal_out: pl.Out[pl.Tensor[[nr, stride], pl.INT32]],
+        ) -> pl.Tensor[[1, sz], pl.FP32]:
+            ctx = pld.get_comm_ctx(signal)
+            my_rank = pld.rank(ctx)
+            for peer in pl.range(nr):
+                if peer != my_rank:
+                    for lane in pl.range(auto_cores):
+                        pld.system.wait(
+                            signal=signal,
+                            offsets=[peer, lane],
+                            expected=0,
+                            cmp=pld.WaitCmp.Eq,
+                        )
+
+            reduced = pl.load(
+                data,
+                [0, 0],
+                [stage_rows, stage_cols],
+                valid_shape=[1, sz],
+            )
+            out = pl.store(reduced, [0, 0], out)
+
+            signal_values = pl.load(
+                signal,
+                [0, 0],
+                [nr, signal_stage_cols],
+                valid_shape=[nr, stride],
+            )
+            pl.store(signal_values, [0, 0], signal_out)
+            return out
+
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def consume_orch(
+            self,
+            data: pld.DistributedTensor[[1, sz], pl.FP32],
+            signal: pld.DistributedTensor[[nr, stride], pl.INT32],
+            out: pl.Out[pl.Tensor[[1, sz], pl.FP32]],
+            signal_out: pl.Out[pl.Tensor[[nr, stride], pl.INT32]],
+        ) -> pl.Tensor[[1, sz], pl.FP32]:
+            return self.consume_step(data, signal, out, signal_out)
+
+        @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
+        def host_orch(
+            self,
+            inputs: pl.Tensor[[nr, 1, sz], pl.FP32],
+            outputs: pl.Out[pl.Tensor[[nr, 1, sz], pl.FP32]],
+            signal_outputs: pl.Out[pl.Tensor[[nr, nr, stride], pl.INT32]],
+        ) -> pl.Tensor[[nr, 1, sz], pl.FP32]:
+            data_buf = pld.alloc_window_buffer(sz * pl.FP32.get_byte())
+            signal_buf = pld.alloc_window_buffer(nr * stride * pl.INT32.get_byte())
+
+            # Static P (pl.range(nr), not pl.range(pld.world_size())) so the
+            # Plan 100 policy uses the P=4 column at this payload and selects
+            # cn8. The dynamic-domain fallback is covered by the UT suite.
+            for rank in pl.range(nr):
+                data = pld.window(data_buf, [1, sz], dtype=pl.FP32)
+                signal = pld.window(signal_buf, [nr, stride], dtype=pl.INT32)
+                self.publish_orch(inputs[rank], data, signal, device=rank)
+
+            data = pld.window(data_buf, [1, sz], dtype=pl.FP32)
+            signal = pld.window(signal_buf, [nr, stride], dtype=pl.INT32)
+            # NO core_num -> plan-100 auto-select (payload-based multi-AIV width).
+            data = pld.tensor.allreduce(data, signal, op=pld.ReduceOp.Sum)
+
+            for rank in pl.range(nr):
+                self.consume_orch(
+                    data,
+                    signal,
+                    outputs[rank],
+                    signal_outputs[rank],
+                    device=rank,
+                )
+            return outputs
+
+    return HostTensorAllReduceMulticoreAuto
 
 
 def _build_multicore_allreduce_signal_reuse(
@@ -335,6 +477,67 @@ class TestL3HostTensorAllReduceMulticore:
                     f"signal lane not self-cleared for P={n_ranks}, C={core_num}, size={size}, "
                     f"stride={signal_stride}, receiver={rank}, sender={peer}: "
                     f"got {signal_outputs[rank, peer].tolist()}"
+                )
+
+    @pytest.mark.parametrize(
+        ("n_ranks", "size", "signal_stride"),
+        [
+            # 32768 fp32 = 128 KiB per rank with static P=4 lands in the P=4
+            # policy column at its measured 128 KiB crossover -> cn8. 128 KiB
+            # fits in the 910B2 AIV Vec UB (188 KiB); a dynamic-P equivalent
+            # would need >=256 KiB to reach cn8 and would overflow UB.
+            pytest.param(4, 32768, 8, id="p4-128KiB-auto-cn8"),
+        ],
+    )
+    def test_multicore_auto_default_core_num_at_large_payload(
+        self,
+        test_config,
+        device_ids,
+        n_ranks,
+        size,
+        signal_stride,
+    ):
+        """Plan 100 regression: an ABSENT ``core_num`` on a large-payload HOST
+        mesh allreduce auto-selects the multi-AIV width at lowering (8 blocks at
+        280 KiB per rank) and the device path is correct, with every auto-used
+        signal lane self-cleared. The width itself is a lowering-time property
+        covered by the UT suite; this ST guards the real-device path through the
+        no-``core_num`` route.
+        """
+        if len(device_ids) < n_ranks:
+            pytest.skip(
+                f"multicore auto host allreduce P={n_ranks} needs {n_ranks} devices, got {device_ids}"
+            )
+
+        program = _build_multicore_allreduce_auto_program(n_ranks, size, signal_stride)
+        compiled = ir.compile(
+            program,
+            platform=test_config.platform,
+            distributed_config=DistributedConfig(
+                device_ids=device_ids[:n_ranks],
+                num_sub_workers=0,
+            ),
+        )
+
+        inputs = _make_rank_inputs(n_ranks, size)
+        outputs = torch.zeros((n_ranks, 1, size), dtype=torch.float32)
+        signal_outputs = torch.zeros((n_ranks, n_ranks, signal_stride), dtype=torch.int32)
+
+        compiled(inputs, outputs, signal_outputs)
+
+        expected_outputs = _expected_allreduce(inputs)
+        assert torch.allclose(outputs, expected_outputs, rtol=1e-4, atol=1e-5), (
+            f"auto-default multicore host allreduce P={n_ranks}, size={size} mismatch: "
+            f"max diff = {(outputs - expected_outputs).abs().max().item()}"
+        )
+
+        for rank in range(n_ranks):
+            for peer in range(n_ranks):
+                if peer == rank:
+                    continue
+                assert torch.all(signal_outputs[rank, peer, :8] == 0), (
+                    f"auto-selected signal lane not self-cleared for P={n_ranks}, size={size}, "
+                    f"receiver={rank}, sender={peer}: got {signal_outputs[rank, peer].tolist()}"
                 )
 
     @pytest.mark.parametrize(
