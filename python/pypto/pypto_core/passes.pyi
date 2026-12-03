@@ -78,6 +78,7 @@ class IRProperty(Enum):
     AsyncHandleProvenance = ...
     ClosedTypeSymbols = ...
     RuntimeScopeLifetimeValid = ...
+    AsyncSessionsMaterialized = ...
 
 class IRPropertySet:
     """A set of IR properties backed by a bitset."""
@@ -844,6 +845,19 @@ def materialize_comm_domain_scopes() -> Pass:
     :func:`synthesize_allreduce_signals` and before
     :func:`lower_host_tensor_collectives`, while the host dispatch chain is
     still intact.
+    """
+
+def materialize_async_sessions() -> Pass:
+    """Collapse redundant ``pld.system.make_session`` calls onto a shared anchor.
+
+    Keys a session by ``(engine, comm_ctx Var identity)``. Keeps the first call
+    per key visible in a region as the anchor and redirects every dominated
+    duplicate's result onto it, dropping the duplicate statement where its
+    enclosing block allows. Redundant-call elimination only: never hoists or
+    moves a call across a loop, branch, or ``ScopeStmt`` boundary.
+
+    Runs after :func:`materialize_comm_domain_scopes` and before
+    :func:`lower_host_tensor_collectives`.
     """
 
 def lower_host_tensor_collectives() -> Pass:

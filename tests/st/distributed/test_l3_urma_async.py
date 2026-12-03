@@ -774,6 +774,73 @@ def _build_tile_self_peer(n_ranks: int, *, use_get: bool):
     return _invalid_host_orch(n_ranks, _invalid_chip_orch(n_ranks, publish))
 
 
+def _build_tile_session_reuse(n_ranks: int):
+    """Gather-PUT one row to two peers with one reusable session and two deferrals."""
+
+    @pl.jit.incore
+    def publish(
+        inp: pl.Tensor[[n_ranks, SIZE], pl.FP32],
+        data: pl.InOut[pld.DistributedTensor[[n_ranks, SIZE], pl.FP32]],
+    ) -> pld.DistributedTensor[[n_ranks, SIZE], pl.FP32]:
+        data_ctx = pld.get_comm_ctx(data)
+        rank = pld.rank(data_ctx)
+        row = pl.load(inp, [rank, 0], [1, SIZE])
+        data = pl.store(row, [rank, 0], data)
+        _session = pld.system.make_session(data_ctx)
+        duplicate = pld.system.make_session(data_ctx)
+        src = pl.tensor.view(data, [1, SIZE], offsets=[rank, 0])
+        dst = pl.tensor.view(data, [1, SIZE], offsets=[rank, 0])
+        for peer_offset in pl.range(1, 3):
+            peer = (rank + peer_offset) % n_ranks
+            _after, event = pld.tile.put_async(dst, peer, src, duplicate)
+            pld.system.defer_wait_event(event, duplicate)
+        return data
+
+    @pl.jit.incore
+    def rendezvous_readback(
+        data: pld.DistributedTensor[[n_ranks, SIZE], pl.FP32],
+        signal: pl.InOut[pld.DistributedTensor[[n_ranks, 1], pl.INT32]],
+        out: pl.Out[pl.Tensor[[n_ranks, SIZE], pl.FP32]],
+    ) -> pl.Tensor[[n_ranks, SIZE], pl.FP32]:
+        signal_ctx = pld.get_comm_ctx(signal)
+        rank = pld.rank(signal_ctx)
+        for peer in pl.range(n_ranks):
+            if peer != rank:
+                pld.system.notify(signal, peer=peer, offsets=[rank, 0], value=1, op=pld.NotifyOp.Set)
+        for peer in pl.range(n_ranks):
+            if peer != rank:
+                pld.system.wait(signal, offsets=[peer, 0], expected=1, cmp=pld.WaitCmp.Ge)
+        for row in pl.range(n_ranks):
+            values = pl.load(data, [row, 0], [1, SIZE])
+            out = pl.store(values, [row, 0], out)
+        return out
+
+    @pl.jit
+    def chip_orch(
+        inp: pl.Tensor[[n_ranks, SIZE], pl.FP32],
+        out: pl.Out[pl.Tensor[[n_ranks, SIZE], pl.FP32]],
+        data: pl.InOut[pld.DistributedTensor[[n_ranks, SIZE], pl.FP32]],
+        signal: pl.InOut[pld.DistributedTensor[[n_ranks, 1], pl.INT32]],
+    ) -> pl.Tensor[[n_ranks, SIZE], pl.FP32]:
+        published = publish(inp, data)
+        return rendezvous_readback(published, signal, out)
+
+    @pl.jit.host
+    def host_orch(
+        inputs: pl.Tensor[[n_ranks, n_ranks, SIZE], pl.FP32],
+        outputs: pl.Out[pl.Tensor[[n_ranks, n_ranks, SIZE], pl.FP32]],
+    ) -> pl.Tensor[[n_ranks, n_ranks, SIZE], pl.FP32]:
+        data_buf = pld.alloc_window_buffer(n_ranks * SIZE * pl.FP32.get_byte())
+        signal_buf = pld.alloc_window_buffer(n_ranks * pl.INT32.get_byte())
+        for rank in pl.range(pld.world_size()):
+            data = pld.window(data_buf, [n_ranks, SIZE], dtype=pl.FP32)
+            signal = pld.window(signal_buf, [n_ranks, 1], dtype=pl.INT32)
+            chip_orch(inputs[rank], outputs[rank], data, signal, device=rank)
+        return outputs
+
+    return host_orch
+
+
 def _build_zero_length(n_ranks: int):
     """A PUT whose runtime transfer extent is zero."""
 
@@ -1268,6 +1335,22 @@ class TestL3UrmaAsync:
         expected = _expected_exchange(n_ranks)
         assert torch.allclose(outputs, expected), (
             f"PUT-only P={n_ranks} mismatch: max diff = {(outputs - expected).abs().max().item()}"
+        )
+
+    def test_tile_session_reuse_across_two_peers(self, test_config, device_ids):
+        """One materialized session services two Gather PUT peers and both deferrals."""
+        n_ranks = 4
+        if len(device_ids) < n_ranks:
+            pytest.skip(f"A5 TMR session reuse across two peers needs {n_ranks} devices")
+
+        outputs = _run_single_output(test_config, device_ids, n_ranks, _build_tile_session_reuse)
+        expected = torch.zeros((n_ranks, n_ranks, SIZE), dtype=torch.float32)
+        values = torch.arange(SIZE, dtype=torch.float32)
+        for receiver in range(n_ranks):
+            for source in (receiver, (receiver - 1) % n_ranks, (receiver - 2) % n_ranks):
+                expected[receiver, source, :] = values + source * 1000
+        assert torch.equal(outputs, expected), (
+            f"two-peer session reuse mismatch: max diff = {(outputs - expected).abs().max().item()}"
         )
 
     def test_put_get_no_handshake(self, test_config, device_ids):

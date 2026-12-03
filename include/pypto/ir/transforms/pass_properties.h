@@ -69,6 +69,14 @@ inline const PassProperties kLowerHostTensorCollectivesProperties{
     .required = {IRProperty::CommDomainScopesMaterialized},
     .produced = {IRProperty::CommDomainScopesMaterialized}};
 
+// Runs right after MaterializeCommDomainScopes, before LowerHostTensorCollectives: merges
+// redundant make_session calls that share an engine and comm_ctx Var identity within the
+// anchor-visibility rules documented on the pass itself. Removes calls only, never moves or
+// adds one, so it needs nothing CommDomainScopesMaterialized didn't already establish.
+inline const PassProperties kMaterializeAsyncSessionsProperties{
+    .required = {IRProperty::CommDomainScopesMaterialized},
+    .produced = {IRProperty::AsyncSessionsMaterialized}};
+
 // -- LowerL2TensorCollectives pass (runs before DeriveCallDirections)
 //    Rewrites a managed collective written in a CHIP/L2 orchestration body into a
 //    call to a synthesized AIV kernel backed by the builtin template source. It

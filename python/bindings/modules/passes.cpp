@@ -185,7 +185,10 @@ void BindPass(nb::module_& m) {
              "Distributed async events and sessions trace to matching SSA definitions")
       .value("ClosedTypeSymbols", IRProperty::ClosedTypeSymbols, "Function signature symbols are bound")
       .value("RuntimeScopeLifetimeValid", IRProperty::RuntimeScopeLifetimeValid,
-             "Tensor uses respect materialized runtime scope lifetimes");
+             "Tensor uses respect materialized runtime scope lifetimes")
+      .value("AsyncSessionsMaterialized", IRProperty::AsyncSessionsMaterialized,
+             "Every put_async/get_async/wait_event session operand resolves to a make_session Var "
+             "defined earlier in the same function");
 
   // Bind IRPropertySet
   auto ir_property_set = nb::class_<IRPropertySet>(passes, "IRPropertySet", "A set of IR properties");
@@ -726,6 +729,12 @@ void BindPass(nb::module_& m) {
              "body in nested CommDomainScopeStmts (one per inferred comm domain). Runs\n"
              "late in the default pipeline after phase-fence expansion and before\n"
              "LowerHostTensorCollectives, while the host dispatch chain is still intact.");
+  passes.def("materialize_async_sessions", &pass::MaterializeAsyncSessions,
+             "Collapse redundant pld.system.make_session calls that share an engine and comm_ctx\n"
+             "Var identity onto one anchor, redirecting every dominated duplicate's result.\n"
+             "Redundant-call elimination only: never hoists or moves a call across a loop,\n"
+             "branch, or ScopeStmt boundary. Runs after MaterializeCommDomainScopes and before\n"
+             "LowerHostTensorCollectives.");
   passes.def("lower_host_tensor_collectives", &pass::LowerHostTensorCollectives,
              "Lower host-level pld.tensor.allreduce calls to builtin tensor collective dispatches.");
   passes.def("legalize_spmd_launches", &pass::LegalizeSpmdLaunches,

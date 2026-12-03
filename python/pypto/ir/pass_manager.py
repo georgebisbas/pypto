@@ -282,6 +282,10 @@ class PassManager:
             # still discoverable.
             passes.synthesize_allreduce_signals,
             passes.materialize_comm_domain_scopes,
+            # Collapse redundant pld.system.make_session calls now that comm
+            # domains are materialized, while the host dispatch chain built
+            # above is still the layer about to be lowered away.
+            passes.materialize_async_sessions,
             passes.lower_host_tensor_collectives,
             passes.materialize_dist_tensor_ctx,
             passes.simplify,

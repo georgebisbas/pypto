@@ -141,6 +141,8 @@ std::string IRPropertyToString(IRProperty prop) {
       return "ClosedTypeSymbols";
     case IRProperty::RuntimeScopeLifetimeValid:
       return "RuntimeScopeLifetimeValid";
+    case IRProperty::AsyncSessionsMaterialized:
+      return "AsyncSessionsMaterialized";
     default:
       return "Unknown";
   }
@@ -213,7 +215,8 @@ const IRPropertySet& GetVerifiedProperties() {
                                    IRProperty::AtomicAddDtypeValid,
                                    IRProperty::AccStorePhaseValid,
                                    IRProperty::ClosedTypeSymbols,
-                                   IRProperty::AsyncHandleProvenance};
+                                   IRProperty::AsyncHandleProvenance,
+                                   IRProperty::AsyncSessionsMaterialized};
   return props;
 }
 
@@ -271,7 +274,8 @@ const IRPropertySet& GetDefaultVerifyProperties() {
                                    IRProperty::TileTypeCoherence,
                                    IRProperty::ArrayNotEscaped,
                                    IRProperty::AsyncHandleProvenance,
-                                   IRProperty::RuntimeScopeLifetimeValid};
+                                   IRProperty::RuntimeScopeLifetimeValid,
+                                   IRProperty::AsyncSessionsMaterialized};
   return props;
 }
 

@@ -95,6 +95,10 @@ PropertyVerifierPtr CreateTypeCheckPropertyVerifier();
 /// Verify async handle provenance and tile GET completion on the domain-materialized program.
 PropertyVerifierPtr CreateAsyncHandleProvenanceVerifier();
 
+/// Verify every put_async/get_async/wait_event/defer_wait_event session operand resolves to a
+/// pld.system.make_session Var defined earlier in the same function.
+PropertyVerifierPtr CreateAsyncSessionsMaterializedPropertyVerifier();
+
 /**
  * @brief Factory function for creating no nested call property verifier
  * @return Shared pointer to NoNestedCall PropertyVerifier

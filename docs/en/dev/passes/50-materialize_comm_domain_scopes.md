@@ -68,7 +68,7 @@ round trips preserve the field.
 ```
 
 The pass runs near the end of the default pipeline, immediately before
-[`LowerHostTensorCollectives`](51-lower_host_tensor_collectives.md) and the final
+[`LowerHostTensorCollectives`](52-lower_host_tensor_collectives.md) and the final
 `Simplify`. None of the intervening passes between `InlineFunctions` and here
 touches the host_orch alloc/window/dispatch chain: host_orch is never
 tile-lowered, and L2 (chip-level) orchestrations are never inlined into L3, so

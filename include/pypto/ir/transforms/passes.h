@@ -267,6 +267,21 @@ Pass SynthesizeAllReduceSignals();
 Pass MaterializeCommDomainScopes();
 
 /**
+ * @brief Collapse redundant ``pld.system.make_session`` calls onto a shared anchor.
+ *
+ * Keys a session by ``(engine, comm_ctx Var identity)``: two ``make_session`` calls with an
+ * equal key construct interchangeable sessions, since a session is peer-independent and reused
+ * across every submission issued on it. Runs right after
+ * ``MaterializeCommDomainScopes``: keeps the first call per key per anchor-visible region as
+ * the anchor and redirects every dominated duplicate's result onto it, dropping the duplicate
+ * statement where its enclosing block allows. Never moves a call or merges across a
+ * ``ScopeStmt`` boundary or a conditionally-executed region — declining to merge is always
+ * correct, so this is redundant-call elimination only, not a hoist. See
+ * ``materialize_async_sessions_pass.cpp`` for the exact anchor-visibility rules.
+ */
+Pass MaterializeAsyncSessions();
+
+/**
  * @brief Lower host-level ``pld.tensor.allreduce`` calls to internal builtin chip dispatches.
  */
 Pass LowerHostTensorCollectives();

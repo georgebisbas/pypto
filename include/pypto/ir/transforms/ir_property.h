@@ -164,6 +164,8 @@ enum class IRProperty : uint64_t {
   AsyncHandleProvenance,      ///< Distributed events and sessions trace to matching SSA definitions
   ClosedTypeSymbols,          ///< Function signatures only reference symbols supplied by their parameters
   RuntimeScopeLifetimeValid,  ///< Orchestration operands respect runtime tensor scope lifetimes
+  AsyncSessionsMaterialized,  ///< Every put_async/get_async/wait_event session operand resolves to a
+                              ///< make_session Var defined earlier in the same function
   kCount                      ///< Sentinel (must be last)
 };
 
@@ -299,8 +301,8 @@ enum class VerificationLevel {
  * ReturnParamsExplicit, AivSplitValid, AivSplitLoweredValid, TileMemoryInferred, TileOps2D,
  * HardSyncallOccupancyValid, IterArgCarryClassified, RuntimeScopesMaterialized, DistTensorCtxMaterialized,
  * GraphBoundaryLegalized, AccToGmStoreValid, FixpipeEpilogueValid, AccCompactValid, AtomicAddDtypeValid,
- * AccStorePhaseValid, ClosedTypeSymbols, AsyncHandleProvenance} — lightweight checks that catch the
- * most common IR errors.
+ * AccStorePhaseValid, ClosedTypeSymbols, AsyncHandleProvenance, AsyncSessionsMaterialized} —
+ * lightweight checks that catch the most common IR errors.
  */
 const IRPropertySet& GetVerifiedProperties();
 
@@ -321,7 +323,8 @@ const IRPropertySet& GetStructuralProperties();
  *
  * Returns {SSAForm, TypeChecked, SimtValid, RegScopeValid, HardwareLoopContractValid, NoNestedCalls,
  * BreakContinueValid, NoRedundantBlocks, UseAfterDef, OutParamNotShadowed, NoNestedInCore, TileTypeCoherence,
- * ArrayNotEscaped, AsyncHandleProvenance, RuntimeScopeLifetimeValid} — the properties checked by
+ * ArrayNotEscaped, AsyncHandleProvenance, RuntimeScopeLifetimeValid, AsyncSessionsMaterialized} —
+ * the properties checked by
  * run_verifier() when no explicit set is given.
  */
 const IRPropertySet& GetDefaultVerifyProperties();
