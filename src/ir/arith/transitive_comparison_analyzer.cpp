@@ -585,8 +585,7 @@ CompareResult TransitiveComparisonAnalyzer::Impl::TryCompare(const ExprPtr& lhs_
   }
 
   auto [lhs, rhs, offset] = ExtractOffsets(lhs_expr, rhs_expr);
-  const bool may_wrap =
-      parent_ && (parent_->const_int_bound.MayWrap(lhs_expr) || parent_->const_int_bound.MayWrap(rhs_expr));
+  const bool may_wrap = parent_ && (parent_->MayWrap(lhs_expr) || parent_->MayWrap(rhs_expr));
 
   // Tautological case: same base expression (e.g., x+1 vs x+2). Adding a
   // constant is a permutation of the dtype's values, so it preserves equality

@@ -97,19 +97,36 @@ inline bool NegWouldOverflow(int64_t a) { return a == std::numeric_limits<int64_
 
 namespace detail {
 
+/// The value domain of an integer dtype. `INDEX` is the signed 64-bit domain.
+struct DTypeRange {
+  bool valid;
+  bool is_unsigned;
+  unsigned bits;
+  __int128 lo;
+  __int128 hi;
+};
+
+inline DTypeRange DTypeRangeOf(const DataType& dtype) {
+  constexpr __int128 kI64Min = std::numeric_limits<int64_t>::min();
+  constexpr __int128 kI64Max = std::numeric_limits<int64_t>::max();
+  if (dtype == DataType::INDEX) return {true, false, 64, kI64Min, kI64Max};
+  if (!dtype.IsInt()) return {false, false, 0, 0, 0};
+  const size_t bits = dtype.GetBit();
+  if (bits == 0 || bits > 64) return {false, false, 0, 0, 0};
+  if (dtype.IsUnsignedInt()) {
+    const __int128 hi = (bits >= 64) ? static_cast<__int128>(std::numeric_limits<uint64_t>::max())
+                                     : ((static_cast<__int128>(1) << bits) - 1);
+    return {true, true, static_cast<unsigned>(bits), 0, hi};
+  }
+  if (bits >= 64) return {true, false, 64, kI64Min, kI64Max};
+  const __int128 hi = (static_cast<__int128>(1) << (bits - 1)) - 1;
+  return {true, false, static_cast<unsigned>(bits), -hi - 1, hi};
+}
+
 /// Whether ``value`` is exactly representable in ``dtype``.
 inline bool ConstIntFitsDtype(int64_t value, const DataType& dtype) {
-  if (dtype == DataType::INDEX) return true;  // index is the 64-bit signed domain
-  const size_t bits = dtype.GetBit();
-  if (bits == 0 || bits > 64) return false;
-  if (dtype.IsUnsignedInt()) {
-    if (value < 0) return false;
-    if (bits >= 64) return true;
-    return static_cast<uint64_t>(value) <= ((1ULL << bits) - 1ULL);
-  }
-  if (bits >= 64) return true;
-  const int64_t limit = static_cast<int64_t>(1ULL << (bits - 1));
-  return value >= -limit && value <= limit - 1;
+  const DTypeRange range = DTypeRangeOf(dtype);
+  return range.valid && static_cast<__int128>(value) >= range.lo && static_cast<__int128>(value) <= range.hi;
 }
 
 /// Floor division/modulo folds and rewrites use mathematical int64_t values.

@@ -80,6 +80,25 @@ struct ConstIntBound {
   [[nodiscard]] bool is_non_negative() const { return !min_unbounded && min_value >= 0; }
   [[nodiscard]] bool is_positive() const { return !min_unbounded && min_value > 0; }
   [[nodiscard]] bool is_everything() const { return min_unbounded && max_unbounded; }
+
+  /// Construct a finite interval. `may_wrap` records whether evaluating the
+  /// expression can leave its dtype.
+  [[nodiscard]] static ConstIntBound Finite(int64_t lo, int64_t hi, bool may_wrap = false) {
+    return {lo, hi, false, false, may_wrap};
+  }
+  /// A lower-bounded interval with no upper bound.
+  [[nodiscard]] static ConstIntBound AtLeast(int64_t lo, bool may_wrap = false) {
+    return {lo, kPosInf, false, true, may_wrap};
+  }
+  /// An upper-bounded interval with no lower bound.
+  [[nodiscard]] static ConstIntBound AtMost(int64_t hi, bool may_wrap = false) {
+    return {kNegInf, hi, true, false, may_wrap};
+  }
+  /// Untyped top: no information about the value or its dtype. A typed full
+  /// range is `Finite(dtype.lo, dtype.hi, may_wrap)`, which is different.
+  [[nodiscard]] static ConstIntBound Top(bool may_wrap = false) {
+    return {kNegInf, kPosInf, true, true, may_wrap};
+  }
 };
 
 // Forward declarations.
@@ -418,6 +437,9 @@ class Analyzer : public std::enable_shared_from_this<Analyzer> {
 
   /// Prove that a boolean condition is always true.
   bool CanProve(const ExprPtr& cond);
+
+  /// Conservative: can evaluating this expression wrap in its dtype?
+  [[nodiscard]] bool MayWrap(const ExprPtr& expr) const;
 
   /// Create a constraint scope (RAII guard).
   /// Within the returned scope, the constraint is assumed true.

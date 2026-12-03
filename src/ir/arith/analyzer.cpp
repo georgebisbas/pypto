@@ -96,6 +96,8 @@ ExprPtr Analyzer::Simplify(const ExprPtr& expr, int steps) {
   return result;
 }
 
+bool Analyzer::MayWrap(const ExprPtr& expr) const { return const_int_bound.MayWrap(expr); }
+
 bool Analyzer::CanProveGreaterEqual(const ExprPtr& expr, int64_t lower_bound) {
   auto bound = const_int_bound(Simplify(expr));
   return !bound.min_unbounded && bound.min_value >= lower_bound;
@@ -188,7 +190,7 @@ bool Analyzer::CanProve(const ExprPtr& cond) {
     // wrapping. Use its facts only when neither operand can wrap; at the dtype
     // edges mathematical reasoning can prove a polarity that is false at
     // INT64_MIN (issue #3128).
-    if (const_int_bound.MayWrap(lhs) || const_int_bound.MayWrap(rhs)) return false;
+    if (MayWrap(lhs) || MayWrap(rhs)) return false;
     IntSetEvalGuard guard(in_int_set_eval_);
     // Standalone CanonicalSimplifier (no parent) for algebraic cancellations like
     // (n-1)-n -> -1. Intentionally parent-less to avoid recursion back into Analyzer.

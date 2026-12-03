@@ -110,61 +110,35 @@ static int64_t InfAwarePow(int64_t base, int64_t exp) {
 // ============================================================================
 
 /// Return the "everything is possible" bound.
-static Bound Everything() { return {Bound::kNegInf, Bound::kPosInf, true, true, true}; }
-
-/// Value domain of an integer dtype. `INDEX` is the signed 64-bit domain.
-struct DTypeDomain {
-  bool valid;
-  bool is_unsigned;
-  unsigned bits;
-  __int128 lo;
-  __int128 hi;
-};
-
-static DTypeDomain DomainOf(DataType dtype) {
-  constexpr __int128 kI64Min = std::numeric_limits<int64_t>::min();
-  constexpr __int128 kI64Max = std::numeric_limits<int64_t>::max();
-  if (dtype == DataType::INDEX) return {true, false, 64, kI64Min, kI64Max};
-  if (!dtype.IsInt()) return {false, false, 0, 0, 0};
-  const size_t bits = dtype.GetBit();
-  if (bits == 0 || bits > 64) return {false, false, 0, 0, 0};
-  if (dtype.IsUnsignedInt()) {
-    const __int128 hi = (bits >= 64) ? static_cast<__int128>(std::numeric_limits<uint64_t>::max())
-                                     : ((static_cast<__int128>(1) << bits) - 1);
-    return {true, true, static_cast<unsigned>(bits), 0, hi};
-  }
-  if (bits >= 64) return {true, false, 64, kI64Min, kI64Max};
-  const __int128 hi = (static_cast<__int128>(1) << (bits - 1)) - 1;
-  return {true, false, static_cast<unsigned>(bits), -hi - 1, hi};
-}
+static Bound Everything() { return Bound::Top(true); }
 
 /// Top of the dtype's value set. If the dtype cannot be represented in int64
 /// endpoints (UINT64), fall back to the untyped top.
 static Bound FullDtype(DataType dtype) {
-  const auto d = DomainOf(dtype);
+  const auto d = detail::DTypeRangeOf(dtype);
   if (!d.valid || d.lo < std::numeric_limits<int64_t>::min() || d.hi > std::numeric_limits<int64_t>::max()) {
-    return Everything();
+    return Bound::Top(true);
   }
-  return {static_cast<int64_t>(d.lo), static_cast<int64_t>(d.hi), false, false, true};
+  return Bound::Finite(static_cast<int64_t>(d.lo), static_cast<int64_t>(d.hi), true);
 }
 
 /// Project an exact mathematical interval onto the dtype's wrapping domain.
 /// If the exact interval leaves the domain, the runtime may wrap, so the sound
 /// result is the dtype's full range.
 static Bound FromExact(__int128 lo, __int128 hi, DataType dtype, bool operands_may_wrap) {
-  const auto d = DomainOf(dtype);
-  if (!d.valid || lo > hi) return Everything();
+  const auto d = detail::DTypeRangeOf(dtype);
+  if (!d.valid || lo > hi) return Bound::Top(true);
   if (lo < d.lo || hi > d.hi) return FullDtype(dtype);
   if (lo < std::numeric_limits<int64_t>::min() || hi > std::numeric_limits<int64_t>::max()) {
     return FullDtype(dtype);
   }
-  return {static_cast<int64_t>(lo), static_cast<int64_t>(hi), false, false, operands_may_wrap};
+  return Bound::Finite(static_cast<int64_t>(lo), static_cast<int64_t>(hi), operands_may_wrap);
 }
 
 static bool AnyUnbounded(const Bound& b) { return b.min_unbounded || b.max_unbounded; }
 
 static bool FiniteEndpoint(__int128 value, DataType dtype, int64_t& out) {
-  const auto d = DomainOf(dtype);
+  const auto d = detail::DTypeRangeOf(dtype);
   if (!d.valid || value < d.lo || value > d.hi) return false;
   if (value < std::numeric_limits<int64_t>::min() || value > std::numeric_limits<int64_t>::max()) {
     return false;
@@ -251,7 +225,7 @@ class ConstIntBoundAnalyzer::Impl : public ExprFunctor<Bound> {
     // Stored literals need not fit their dtype. Their raw value must not leak
     // a false sign through enclosing arithmetic or a widening Cast.
     if (!detail::ConstIntFitsDtype(op->value_, op->dtype())) return Everything();
-    return {op->value_, op->value_, false, false, false};
+    return Bound::Finite(op->value_, op->value_, false);
   }
 
   Bound VisitExpr_(const ConstFloatPtr& op) override {
@@ -264,12 +238,15 @@ class ConstIntBoundAnalyzer::Impl : public ExprFunctor<Bound> {
     double hi = std::ceil(v);
     int64_t lo_i = (lo < kMin) ? Bound::kNegInf : static_cast<int64_t>(lo);
     int64_t hi_i = (hi > kMax) ? Bound::kPosInf : static_cast<int64_t>(hi);
-    return {lo_i, hi_i};
+    if (lo_i == Bound::kNegInf && hi_i == Bound::kPosInf) return Bound::Top(false);
+    if (lo_i == Bound::kNegInf) return Bound::AtMost(hi_i, false);
+    if (hi_i == Bound::kPosInf) return Bound::AtLeast(lo_i, false);
+    return Bound::Finite(lo_i, hi_i, false);
   }
 
   Bound VisitExpr_(const ConstBoolPtr& op) override {
     int64_t v = op->value_ ? 1 : 0;
-    return {v, v};
+    return Bound::Finite(v, v, false);
   }
 
   Bound VisitExpr_(const VarPtr& op) override {
@@ -588,14 +565,14 @@ class ConstIntBoundAnalyzer::Impl : public ExprFunctor<Bound> {
   static Bound BoundFromOpSemantics(const OpPtr& op) {
     if (!op) return Everything();
     if (IsOp(op, "tile.get_block_idx") || IsOp(op, "tensor.get_block_idx")) {
-      return {0, Bound::kPosInf, false, true, false};
+      return Bound::AtLeast(0, false);
     }
     // The subblock index is the AIV lane under split_aiv: lane 0 or 1.
     if (IsOp(op, "tile.get_subblock_idx") || IsOp(op, "tensor.get_subblock_idx")) {
-      return {0, 1, false, false, false};
+      return Bound::Finite(0, 1, false);
     }
     if (IsOp(op, "tile.get_block_num") || IsOp(op, "tensor.get_block_num")) {
-      return {1, Bound::kPosInf, false, true, false};
+      return Bound::AtLeast(1, false);
     }
     return Everything();
   }
@@ -606,7 +583,7 @@ class ConstIntBoundAnalyzer::Impl : public ExprFunctor<Bound> {
   /// it -- a derived scalar or a caller-supplied parameter alike -- can be
   /// negative at runtime (issue #2500). A caller that knows better binds the
   /// variable; nothing is assumed on its behalf here.
-  static Bound DefaultBound() { return {Bound::kNegInf, Bound::kPosInf, true, true, false}; }
+  static Bound DefaultBound() { return Bound::Top(false); }
 
   Analyzer* parent_;
   std::unordered_map<const Expr*, Bound> var_map_;
@@ -657,10 +634,10 @@ std::function<void()> ConstIntBoundAnalyzer::Impl::EnterConstraint(const ExprPtr
     if (auto ge = As<Ge>(expr)) {
       if (auto var = As<Var>(ge->left_)) {
         auto rb = VisitExpr(ge->right_);
-        if (rb.is_const()) TryTighten(var, {rb.min_value, Bound::kPosInf, false, true});
+        if (rb.is_const()) TryTighten(var, Bound::AtLeast(rb.min_value));
       } else if (auto var = As<Var>(ge->right_)) {
         auto lb = VisitExpr(ge->left_);
-        if (lb.is_const()) TryTighten(var, {Bound::kNegInf, lb.max_value, true, false});
+        if (lb.is_const()) TryTighten(var, Bound::AtMost(lb.max_value));
       }
       return;
     }
@@ -670,13 +647,13 @@ std::function<void()> ConstIntBoundAnalyzer::Impl::EnterConstraint(const ExprPtr
         auto rb = VisitExpr(gt->right_);
         if (rb.is_const()) {
           const auto lower = StrictBound(var, rb.min_value, 1);
-          if (lower != Bound::kPosInf) TryTighten(var, {lower, Bound::kPosInf, false, true});
+          if (lower != Bound::kPosInf) TryTighten(var, Bound::AtLeast(lower));
         }
       } else if (auto var = As<Var>(gt->right_)) {
         auto lb = VisitExpr(gt->left_);
         if (lb.is_const()) {
           const auto upper = StrictBound(var, lb.max_value, -1);
-          if (upper != Bound::kNegInf) TryTighten(var, {Bound::kNegInf, upper, true, false});
+          if (upper != Bound::kNegInf) TryTighten(var, Bound::AtMost(upper));
         }
       }
       return;
@@ -685,10 +662,10 @@ std::function<void()> ConstIntBoundAnalyzer::Impl::EnterConstraint(const ExprPtr
     if (auto le = As<Le>(expr)) {
       if (auto var_l = As<Var>(le->left_)) {
         auto rb = VisitExpr(le->right_);
-        if (rb.is_const()) TryTighten(var_l, {Bound::kNegInf, rb.max_value, true, false});
+        if (rb.is_const()) TryTighten(var_l, Bound::AtMost(rb.max_value));
       } else if (auto var_r = As<Var>(le->right_)) {
         auto lb = VisitExpr(le->left_);
-        if (lb.is_const()) TryTighten(var_r, {lb.min_value, Bound::kPosInf, false, true});
+        if (lb.is_const()) TryTighten(var_r, Bound::AtLeast(lb.min_value));
       }
       return;
     }
@@ -698,13 +675,13 @@ std::function<void()> ConstIntBoundAnalyzer::Impl::EnterConstraint(const ExprPtr
         auto rb = VisitExpr(lt->right_);
         if (rb.is_const()) {
           const auto upper = StrictBound(var, rb.max_value, -1);
-          if (upper != Bound::kNegInf) TryTighten(var, {Bound::kNegInf, upper, true, false});
+          if (upper != Bound::kNegInf) TryTighten(var, Bound::AtMost(upper));
         }
       } else if (auto var = As<Var>(lt->right_)) {
         auto lb = VisitExpr(lt->left_);
         if (lb.is_const()) {
           const auto lower = StrictBound(var, lb.min_value, 1);
-          if (lower != Bound::kPosInf) TryTighten(var, {lower, Bound::kPosInf, false, true});
+          if (lower != Bound::kPosInf) TryTighten(var, Bound::AtLeast(lower));
         }
       }
       return;
@@ -764,7 +741,7 @@ Bound ConstIntBoundAnalyzer::operator()(const ExprPtr& expr) const { return impl
 
 bool ConstIntBoundAnalyzer::MayWrap(const ExprPtr& expr) const {
   const Bound bound = impl_->VisitExpr(expr);
-  if (!DomainOf(GetScalarDtype(expr)).valid) return true;
+  if (!detail::DTypeRangeOf(GetScalarDtype(expr)).valid) return true;
   return bound.may_wrap;
 }
 

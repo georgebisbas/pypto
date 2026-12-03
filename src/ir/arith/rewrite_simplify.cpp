@@ -107,7 +107,7 @@ CompareResult RewriteSimplifier::Impl::TryCompare(const ExprPtr& x, int64_t val)
 
 bool RewriteSimplifier::Impl::MayWrap(const ExprPtr& expr) {
   // No parent: no range facts, so an order rewrite must assume wrapping.
-  return !parent_ || parent_->const_int_bound.MayWrap(expr);
+  return !parent_ || parent_->MayWrap(expr);
 }
 
 void RewriteSimplifier::Impl::Update(const VarPtr& var, const ExprPtr& info) {
