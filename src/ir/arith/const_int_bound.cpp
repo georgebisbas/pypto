@@ -302,8 +302,7 @@ class ConstIntBoundAnalyzer::Impl : public ExprFunctor<Bound> {
     // endpoint corners do not see; full dtype is the sound result.
     if (AnyUnbounded(a) || AnyUnbounded(b)) return FullDtype(dtype);
     return FromExact(static_cast<__int128>(a.min_value) + b.min_value,
-                     static_cast<__int128>(a.max_value) + b.max_value, dtype,
-                     a.may_wrap || b.may_wrap);
+                     static_cast<__int128>(a.max_value) + b.max_value, dtype, a.may_wrap || b.may_wrap);
   }
 
   Bound VisitExpr_(const SubPtr& op) override {
@@ -312,8 +311,7 @@ class ConstIntBoundAnalyzer::Impl : public ExprFunctor<Bound> {
     const DataType dtype = GetScalarDtype(op);
     if (AnyUnbounded(a) || AnyUnbounded(b)) return FullDtype(dtype);
     return FromExact(static_cast<__int128>(a.min_value) - b.max_value,
-                     static_cast<__int128>(a.max_value) - b.min_value, dtype,
-                     a.may_wrap || b.may_wrap);
+                     static_cast<__int128>(a.max_value) - b.min_value, dtype, a.may_wrap || b.may_wrap);
   }
 
   Bound VisitExpr_(const MulPtr& op) override {
