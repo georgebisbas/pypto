@@ -86,12 +86,28 @@ CompareResult RewriteSimplifier::Impl::TryCompare(const ExprPtr& x, int64_t val)
   if (!parent_) return CompareResult::kUnknown;
 
   ConstIntBound bound = parent_->const_int_bound(x);
+  if (bound.min_unbounded && bound.max_unbounded) return CompareResult::kUnknown;
+  if (bound.min_unbounded) {
+    if (bound.max_value < val) return CompareResult::kLT;
+    if (bound.max_value == val) return CompareResult::kLE;
+    return CompareResult::kUnknown;
+  }
+  if (bound.max_unbounded) {
+    if (bound.min_value > val) return CompareResult::kGT;
+    if (bound.min_value == val) return CompareResult::kGE;
+    return CompareResult::kUnknown;
+  }
   if (bound.min_value == val && bound.max_value == val) return CompareResult::kEQ;
   if (bound.min_value > val) return CompareResult::kGT;
   if (bound.min_value == val) return CompareResult::kGE;
   if (bound.max_value < val) return CompareResult::kLT;
   if (bound.max_value == val) return CompareResult::kLE;
   return CompareResult::kUnknown;
+}
+
+bool RewriteSimplifier::Impl::MayWrap(const ExprPtr& expr) {
+  // No parent: no range facts, so an order rewrite must assume wrapping.
+  return !parent_ || parent_->const_int_bound.MayWrap(expr);
 }
 
 void RewriteSimplifier::Impl::Update(const VarPtr& var, const ExprPtr& info) {
@@ -1014,30 +1030,31 @@ ExprPtr RewriteSimplifier::Impl::VisitExpr_(const LtPtr& op) {
   // x < x => false
   PYPTO_TRY_REWRITE(x < x, MakeConstBool(false));
 
-  // Cancellation
-  PYPTO_TRY_REWRITE(x + y < x + z, y < z);
-  PYPTO_TRY_REWRITE(y + x < x + z, y < z);
-  PYPTO_TRY_REWRITE(x + y < z + x, y < z);
-  PYPTO_TRY_REWRITE(y + x < z + x, y < z);
-  PYPTO_TRY_REWRITE(y - x < z - x, y < z);
-  PYPTO_TRY_REWRITE(x - y < x - z, z < y);
+  // Cancellation: only when the enclosed arithmetic cannot wrap.
+  PYPTO_TRY_REWRITE_IF(x + y < x + z, y < z, !MayWrap((x + y).Eval()) && !MayWrap((x + z).Eval()));
+  PYPTO_TRY_REWRITE_IF(y + x < x + z, y < z, !MayWrap((y + x).Eval()) && !MayWrap((x + z).Eval()));
+  PYPTO_TRY_REWRITE_IF(x + y < z + x, y < z, !MayWrap((x + y).Eval()) && !MayWrap((z + x).Eval()));
+  PYPTO_TRY_REWRITE_IF(y + x < z + x, y < z, !MayWrap((y + x).Eval()) && !MayWrap((z + x).Eval()));
+  PYPTO_TRY_REWRITE_IF(y - x < z - x, y < z, !MayWrap((y - x).Eval()) && !MayWrap((z - x).Eval()));
+  PYPTO_TRY_REWRITE_IF(x - y < x - z, z < y, !MayWrap((x - y).Eval()) && !MayWrap((x - z).Eval()));
 
-  // x < x + z => 0 < z
-  PYPTO_TRY_REWRITE(x < x + z, MakeConstInt(0, GetScalarDtype(a)) < z);
-  PYPTO_TRY_REWRITE(x < z + x, MakeConstInt(0, GetScalarDtype(a)) < z);
-  // x < x - z => z < 0
-  PYPTO_TRY_REWRITE(x < x - z, z < MakeConstInt(0, GetScalarDtype(a)));
+  // x < x + z => 0 < z, only when x + z cannot wrap.
+  PYPTO_TRY_REWRITE_IF(x < x + z, MakeConstInt(0, GetScalarDtype(a)) < z, !MayWrap((x + z).Eval()));
+  PYPTO_TRY_REWRITE_IF(x < z + x, MakeConstInt(0, GetScalarDtype(a)) < z, !MayWrap((z + x).Eval()));
+  PYPTO_TRY_REWRITE_IF(x < x - z, z < MakeConstInt(0, GetScalarDtype(a)), !MayWrap((x - z).Eval()));
 
-  // Constant rearrangement
-  PYPTO_TRY_REWRITE(x + c1 < c2, x < c2 - c1);
-  PYPTO_TRY_REWRITE(x - c1 < c2, x < c2 + c1);
-  PYPTO_TRY_REWRITE(c1 - x < c2, c1 - c2 < x);
-  PYPTO_TRY_REWRITE(c1 < x + c2, c1 - c2 < x);
-  PYPTO_TRY_REWRITE(c1 < x - c2, c1 + c2 < x);
+  // Constant rearrangement, only when both sides' arithmetic is in range.
+  PYPTO_TRY_REWRITE_IF(x + c1 < c2, x < c2 - c1, !MayWrap((x + c1).Eval()) && !MayWrap((c2 - c1).Eval()));
+  PYPTO_TRY_REWRITE_IF(x - c1 < c2, x < c2 + c1, !MayWrap((x - c1).Eval()) && !MayWrap((c2 + c1).Eval()));
+  PYPTO_TRY_REWRITE_IF(c1 - x < c2, c1 - c2 < x, !MayWrap((c1 - x).Eval()) && !MayWrap((c1 - c2).Eval()));
+  PYPTO_TRY_REWRITE_IF(c1 < x + c2, c1 - c2 < x, !MayWrap((x + c2).Eval()) && !MayWrap((c1 - c2).Eval()));
+  PYPTO_TRY_REWRITE_IF(c1 < x - c2, c1 + c2 < x, !MayWrap((x - c2).Eval()) && !MayWrap((c1 + c2).Eval()));
 
-  // Multiply by positive/negative constant
-  PYPTO_TRY_REWRITE_IF(x * c1 < y * c1, x < y, c1.Eval()->value_ > 0);
-  PYPTO_TRY_REWRITE_IF(x * c1 < y * c1, y < x, c1.Eval()->value_ < 0);
+  // Multiply by positive/negative constant, only when the products cannot wrap.
+  PYPTO_TRY_REWRITE_IF(x * c1 < y * c1, x < y,
+                       c1.Eval()->value_ > 0 && !MayWrap((x * c1).Eval()) && !MayWrap((y * c1).Eval()));
+  PYPTO_TRY_REWRITE_IF(x * c1 < y * c1, y < x,
+                       c1.Eval()->value_ < 0 && !MayWrap((x * c1).Eval()) && !MayWrap((y * c1).Eval()));
 
   // FloorDiv comparisons
   // floordiv(x, c1) < c2 => x < c1 * c2 when c1 > 0
@@ -1086,25 +1103,27 @@ ExprPtr RewriteSimplifier::Impl::VisitExpr_(const LePtr& op) {
   // x <= x => true
   PYPTO_TRY_REWRITE(x <= x, MakeConstBool(true));
 
-  // Cancellation
-  PYPTO_TRY_REWRITE(x + y <= x + z, y <= z);
-  PYPTO_TRY_REWRITE(y + x <= x + z, y <= z);
-  PYPTO_TRY_REWRITE(x + y <= z + x, y <= z);
-  PYPTO_TRY_REWRITE(y + x <= z + x, y <= z);
-  PYPTO_TRY_REWRITE(y - x <= z - x, y <= z);
+  // Cancellation: only when the enclosed arithmetic cannot wrap.
+  PYPTO_TRY_REWRITE_IF(x + y <= x + z, y <= z, !MayWrap((x + y).Eval()) && !MayWrap((x + z).Eval()));
+  PYPTO_TRY_REWRITE_IF(y + x <= x + z, y <= z, !MayWrap((y + x).Eval()) && !MayWrap((x + z).Eval()));
+  PYPTO_TRY_REWRITE_IF(x + y <= z + x, y <= z, !MayWrap((x + y).Eval()) && !MayWrap((z + x).Eval()));
+  PYPTO_TRY_REWRITE_IF(y + x <= z + x, y <= z, !MayWrap((y + x).Eval()) && !MayWrap((z + x).Eval()));
+  PYPTO_TRY_REWRITE_IF(y - x <= z - x, y <= z, !MayWrap((y - x).Eval()) && !MayWrap((z - x).Eval()));
   // x - y <= x - z => z <= y
-  PYPTO_TRY_REWRITE(x - y <= x - z, z <= y);
+  PYPTO_TRY_REWRITE_IF(x - y <= x - z, z <= y, !MayWrap((x - y).Eval()) && !MayWrap((x - z).Eval()));
 
-  // Constant rearrangement
-  PYPTO_TRY_REWRITE(x + c1 <= c2, x <= c2 - c1);
-  PYPTO_TRY_REWRITE(x - c1 <= c2, x <= c2 + c1);
-  PYPTO_TRY_REWRITE(c1 <= x + c2, c1 - c2 <= x);
-  PYPTO_TRY_REWRITE(c1 <= x - c2, c1 + c2 <= x);
-  PYPTO_TRY_REWRITE(c1 - x <= c2, c1 - c2 <= x);
+  // Constant rearrangement, only when both sides' arithmetic is in range.
+  PYPTO_TRY_REWRITE_IF(x + c1 <= c2, x <= c2 - c1, !MayWrap((x + c1).Eval()) && !MayWrap((c2 - c1).Eval()));
+  PYPTO_TRY_REWRITE_IF(x - c1 <= c2, x <= c2 + c1, !MayWrap((x - c1).Eval()) && !MayWrap((c2 + c1).Eval()));
+  PYPTO_TRY_REWRITE_IF(c1 <= x + c2, c1 - c2 <= x, !MayWrap((x + c2).Eval()) && !MayWrap((c1 - c2).Eval()));
+  PYPTO_TRY_REWRITE_IF(c1 <= x - c2, c1 + c2 <= x, !MayWrap((x - c2).Eval()) && !MayWrap((c1 + c2).Eval()));
+  PYPTO_TRY_REWRITE_IF(c1 - x <= c2, c1 - c2 <= x, !MayWrap((c1 - x).Eval()) && !MayWrap((c1 - c2).Eval()));
 
-  // Multiply by positive/negative constant
-  PYPTO_TRY_REWRITE_IF(x * c1 <= y * c1, x <= y, c1.Eval()->value_ > 0);
-  PYPTO_TRY_REWRITE_IF(x * c1 <= y * c1, y <= x, c1.Eval()->value_ < 0);
+  // Multiply by positive/negative constant, only when the products cannot wrap.
+  PYPTO_TRY_REWRITE_IF(x * c1 <= y * c1, x <= y,
+                       c1.Eval()->value_ > 0 && !MayWrap((x * c1).Eval()) && !MayWrap((y * c1).Eval()));
+  PYPTO_TRY_REWRITE_IF(x * c1 <= y * c1, y <= x,
+                       c1.Eval()->value_ < 0 && !MayWrap((x * c1).Eval()) && !MayWrap((y * c1).Eval()));
 
   return ret;
 }

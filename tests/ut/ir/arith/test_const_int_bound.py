@@ -558,17 +558,16 @@ class TestVarIdentity:
 
 class TestEdgeCases:
     def test_neg_int64_min(self):
-        """Negating INT64_MIN should not cause UB — saturate to kPosInf."""
+        """Negating INT64_MIN wraps to INT64_MIN; the result spans the domain."""
         b = analyzer(ir.Neg(ci(INT64_MIN), INT, S))
-        # -INT64_MIN overflows int64, so bound saturates
-        assert b.min_value == ConstIntBound.kPosInf
-        assert b.max_value == ConstIntBound.kPosInf
+        assert b.min_value == INT64_MIN
+        assert b.max_value == INT64_MAX
 
     def test_abs_int64_min(self):
-        """Abs of INT64_MIN should saturate rather than UB."""
+        """abs(INT64_MIN) wraps; the result spans the domain."""
         b = analyzer(ir.Abs(ci(INT64_MIN), INT, S))
-        assert b.min_value == ConstIntBound.kPosInf
-        assert b.max_value == ConstIntBound.kPosInf
+        assert b.min_value == INT64_MIN
+        assert b.max_value == INT64_MAX
 
     def test_large_pow_exponent(self):
         """Large exponent should not cause O(e) slowdown — O(log e) expected."""

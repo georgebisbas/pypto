@@ -104,6 +104,10 @@ class RewriteSimplifier::Impl : public ExprFunctor<ExprPtr> {
   /// Returns kUnknown in standalone mode (no parent Analyzer).
   CompareResult TryCompare(const ExprPtr& expr, int64_t val);
 
+  /// Conservative: can this expression wrap in its dtype? Standalone mode has
+  /// no analyzer, so it must assume yes.
+  bool MayWrap(const ExprPtr& expr);
+
   bool CanProveGE(const ExprPtr& expr, int64_t val) {
     auto r = TryCompare(expr, val);
     return r == CompareResult::kGE || r == CompareResult::kGT || r == CompareResult::kEQ;

@@ -110,7 +110,7 @@ std::tuple<ExprPtr, ExprPtr, int64_t> ExtractOffsets(const ExprPtr& lhs, const E
 
 class TransitiveComparisonAnalyzer::Impl {
  public:
-  explicit Impl(Analyzer* /*parent*/) {}
+  explicit Impl(Analyzer* parent) : parent_(parent) {}
 
   [[nodiscard]] CompareResult TryCompare(const ExprPtr& lhs, const ExprPtr& rhs,
                                          bool propagate_inequalities) const;
@@ -122,6 +122,8 @@ class TransitiveComparisonAnalyzer::Impl {
   std::function<void()> EnterConstraint(const ExprPtr& constraint);
 
  private:
+  Analyzer* parent_ = nullptr;
+
   /// Type-safe key for expression identity.
   enum class Key : size_t {};
 
@@ -583,13 +585,23 @@ CompareResult TransitiveComparisonAnalyzer::Impl::TryCompare(const ExprPtr& lhs_
   }
 
   auto [lhs, rhs, offset] = ExtractOffsets(lhs_expr, rhs_expr);
+  const bool may_wrap =
+      parent_ && (parent_->const_int_bound.MayWrap(lhs_expr) || parent_->const_int_bound.MayWrap(rhs_expr));
 
-  // Tautological case: same base expression (e.g., x+1 vs x+2).
+  // Tautological case: same base expression (e.g., x+1 vs x+2). Adding a
+  // constant is a permutation of the dtype's values, so it preserves equality
+  // and inequality even when it wraps; it does not preserve order.
   if (lhs && rhs && lhs.get() == rhs.get()) {
+    if (may_wrap) return offset == 0 ? CompareResult::kEQ : CompareResult::kNE;
     if (offset < 0) return CompareResult::kGT;
     if (offset > 0) return CompareResult::kLT;
     return CompareResult::kEQ;
   }
+
+  // Offset extraction and known-comparison propagation assume mathematical
+  // integers. If either side can wrap, an offset comparison such as x < x+1 is
+  // not order-preserving (issue #3128).
+  if (may_wrap) return CompareResult::kUnknown;
 
   // Use zero sentinel for pure-constant sides.
   auto lhs_key = lhs ? ExprToPreviousKey(lhs) : ExprToPreviousKey(GetZeroExpr());

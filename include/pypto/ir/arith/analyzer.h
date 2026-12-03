@@ -60,17 +60,26 @@ inline CompareResult& operator&=(CompareResult& lhs, CompareResult rhs) {
 struct ConstIntBound {
   int64_t min_value;
   int64_t max_value;
+  /// Unboundedness is a property, not a value: a real INT64_MIN+1 must not be
+  /// confused with "no lower bound". Consumers must use these flags, not the
+  /// sentinel values, when deciding ordering.
+  bool min_unbounded = false;
+  bool max_unbounded = false;
+  /// Whether evaluating the expression can wrap in its dtype. A plain
+  /// variable is never wrapped; an operation is if its exact result can leave
+  /// the dtype. Consumers use this to guard order-preserving rewrites.
+  bool may_wrap = false;
 
   /// Sentinel for positive infinity. Uses INT64_MAX so that -kPosInf avoids overflow.
   static constexpr int64_t kPosInf = std::numeric_limits<int64_t>::max();
   /// Sentinel for negative infinity (= -kPosInf, NOT INT64_MIN).
   static constexpr int64_t kNegInf = -kPosInf;
 
-  [[nodiscard]] bool is_const() const { return min_value == max_value; }
-  [[nodiscard]] bool is_const(int64_t v) const { return min_value == v && max_value == v; }
-  [[nodiscard]] bool is_non_negative() const { return min_value >= 0; }
-  [[nodiscard]] bool is_positive() const { return min_value > 0; }
-  [[nodiscard]] bool is_everything() const { return min_value == kNegInf && max_value == kPosInf; }
+  [[nodiscard]] bool is_const() const { return !min_unbounded && !max_unbounded && min_value == max_value; }
+  [[nodiscard]] bool is_const(int64_t v) const { return is_const() && min_value == v; }
+  [[nodiscard]] bool is_non_negative() const { return !min_unbounded && min_value >= 0; }
+  [[nodiscard]] bool is_positive() const { return !min_unbounded && min_value > 0; }
+  [[nodiscard]] bool is_everything() const { return min_unbounded && max_unbounded; }
 };
 
 // Forward declarations.
@@ -95,6 +104,10 @@ class ConstIntBoundAnalyzer {
 
   /// Compute bounds for an expression.
   ConstIntBound operator()(const ExprPtr& expr) const;
+
+  /// Conservative predicate: can evaluating this expression wrap in its dtype?
+  /// True when the sound bound is unbounded or covers the dtype's full range.
+  [[nodiscard]] bool MayWrap(const ExprPtr& expr) const;
 
   /// Bind a variable to the half-open range [min_val, max_val_exclusive).
   void Bind(const VarPtr& var, int64_t min_val, int64_t max_val_exclusive);

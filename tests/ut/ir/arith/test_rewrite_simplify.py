@@ -570,21 +570,49 @@ class TestComparisonRules:
 
     def test_gt_delegation(self):
         """x > y delegates to y < x (Gt -> Lt delegation)"""
-        # x + y > x + z should simplify to z < y (via Lt delegation)
-        result = simplifier(ir.Gt(ir.Add(x, y, INT, S), ir.Add(x, z, INT, S), DataType.BOOL, S))
+        # x + y > x + z should simplify to z < y (via Lt delegation). The
+        # cancellation is order-preserving only when both sums cannot wrap.
+        ana = Analyzer()
+        for v in (x, y, z):
+            ana.bind(v, 0, 11)
+        try:
+            result = ana.rewrite_simplify(ir.Gt(ir.Add(x, y, INT, S), ir.Add(x, z, INT, S), DataType.BOOL, S))
+        finally:
+            for v in (x, y, z):
+                ana.unbind(v)
         assert_expr_equal(result, ir.Lt(z, y, DataType.BOOL, S))
 
     def test_ge_delegation(self):
         """x >= y delegates to y <= x (Ge -> Le delegation)"""
-        result = simplifier(ir.Ge(ir.Add(x, y, INT, S), ir.Add(x, z, INT, S), DataType.BOOL, S))
+        ana = Analyzer()
+        for v in (x, y, z):
+            ana.bind(v, 0, 11)
+        try:
+            result = ana.rewrite_simplify(ir.Ge(ir.Add(x, y, INT, S), ir.Add(x, z, INT, S), DataType.BOOL, S))
+        finally:
+            for v in (x, y, z):
+                ana.unbind(v)
         assert_expr_equal(result, ir.Le(z, y, DataType.BOOL, S))
 
     def test_lt_self_offset(self):
-        """x < x + z => 0 < z"""
-        result = simplifier(ir.Lt(x, ir.Add(x, z, INT, S), DataType.BOOL, S))
+        """x < x + z => 0 < z when x + z cannot wrap"""
+        ana = Analyzer()
+        for v in (x, z):
+            ana.bind(v, 0, 11)
+        try:
+            result = ana.rewrite_simplify(ir.Lt(x, ir.Add(x, z, INT, S), DataType.BOOL, S))
+        finally:
+            for v in (x, z):
+                ana.unbind(v)
         assert isinstance(result, ir.Lt)
         assert_is_const_int(result.left, 0)
         assert result.right is z
+
+    def test_lt_self_offset_unbounded_is_not_rewritten(self):
+        """x < x + z is not order-preserving when x + z can wrap."""
+        result = simplifier(ir.Lt(x, ir.Add(x, z, INT, S), DataType.BOOL, S))
+        assert isinstance(result, ir.Lt)
+        assert result.left is x
 
     def test_lt_floordiv(self):
         """floordiv(x, c1) < c2 => x < c1*c2 when c1 > 0"""
@@ -611,15 +639,31 @@ class TestComparisonRules:
         )
 
     def test_le_sub_cancel(self):
-        """x - y <= x - z => z <= y"""
-        result = simplifier(ir.Le(ir.Sub(x, y, INT, S), ir.Sub(x, z, INT, S), DataType.BOOL, S))
+        """x - y <= x - z => z <= y when the subtractions cannot wrap"""
+        ana = Analyzer()
+        for v in (x, y, z):
+            ana.bind(v, 0, 11)
+        try:
+            result = ana.rewrite_simplify(ir.Le(ir.Sub(x, y, INT, S), ir.Sub(x, z, INT, S), DataType.BOOL, S))
+        finally:
+            for v in (x, y, z):
+                ana.unbind(v)
         assert isinstance(result, ir.Le)
         assert result.left is z
         assert result.right is y
 
     def test_le_mul_positive(self):
-        """x * 3 <= y * 3 => x <= y"""
-        result = simplifier(ir.Le(ir.Mul(x, ci(3), INT, S), ir.Mul(y, ci(3), INT, S), DataType.BOOL, S))
+        """x * 3 <= y * 3 => x <= y when the products cannot wrap"""
+        ana = Analyzer()
+        for v in (x, y):
+            ana.bind(v, 0, 11)
+        try:
+            result = ana.rewrite_simplify(
+                ir.Le(ir.Mul(x, ci(3), INT, S), ir.Mul(y, ci(3), INT, S), DataType.BOOL, S)
+            )
+        finally:
+            for v in (x, y):
+                ana.unbind(v)
         assert isinstance(result, ir.Le)
         assert result.left is x
         assert result.right is y

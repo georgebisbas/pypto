@@ -5532,11 +5532,13 @@ class TestTensorAssembleValidRegionUnion:
 
         result_type = ir.op.tensor.assemble(target, source, [k, 0]).type
 
-        # Capped at the physical extent, which no proof settles for symbolic k + m.
+        # Capped at the physical extent. For symbolic k, m the sum k + m can
+        # wrap, so the union extent keeps max(k, k + m); collapsing that max to
+        # k + m would assume no wrap.
         assert isinstance(result_type, ir.TensorType)
         view = result_type.tensor_view
         assert view is not None
-        assert ir.python_print(view.valid_shape[0]) == "pl.min(k + m, 64)"
+        assert ir.python_print(view.valid_shape[0]) == "pl.min(pl.max(k, k + m), 64)"
         assert _valid_of(result_type)[1] == 128
 
     def test_clamped_negative_extent_is_not_treated_as_a_dimension_symbol(self):

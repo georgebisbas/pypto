@@ -98,12 +98,12 @@ ExprPtr Analyzer::Simplify(const ExprPtr& expr, int steps) {
 
 bool Analyzer::CanProveGreaterEqual(const ExprPtr& expr, int64_t lower_bound) {
   auto bound = const_int_bound(Simplify(expr));
-  return bound.min_value >= lower_bound;
+  return !bound.min_unbounded && bound.min_value >= lower_bound;
 }
 
 bool Analyzer::CanProveLess(const ExprPtr& expr, int64_t upper_bound) {
   auto bound = const_int_bound(Simplify(expr));
-  return bound.max_value < upper_bound;
+  return !bound.max_unbounded && bound.max_value < upper_bound;
 }
 
 bool Analyzer::CanProveEqual(const ExprPtr& lhs, const ExprPtr& rhs) {
@@ -113,6 +113,29 @@ bool Analyzer::CanProveEqual(const ExprPtr& lhs, const ExprPtr& rhs) {
   ExprPtr diff = Simplify(MakeSub(lhs, rhs));
   auto bound = const_int_bound(diff);
   return bound.is_const(0);
+}
+
+/// Interval order predicates. Unbounded endpoints make an ordering unknown;
+/// they are never compared as numbers.
+static bool BoundMustLt(const ConstIntBound& a, const ConstIntBound& b) {
+  return !a.max_unbounded && !b.min_unbounded && a.max_value < b.min_value;
+}
+
+static bool BoundMustLe(const ConstIntBound& a, const ConstIntBound& b) {
+  return !a.max_unbounded && !b.min_unbounded && a.max_value <= b.min_value;
+}
+
+static bool BoundMustGt(const ConstIntBound& a, const ConstIntBound& b) { return BoundMustLt(b, a); }
+static bool BoundMustGe(const ConstIntBound& a, const ConstIntBound& b) { return BoundMustLe(b, a); }
+
+static bool BoundDisjoint(const ConstIntBound& a, const ConstIntBound& b) {
+  if (!a.max_unbounded && !b.min_unbounded && a.max_value < b.min_value) return true;
+  if (!b.max_unbounded && !a.min_unbounded && b.max_value < a.min_value) return true;
+  return false;
+}
+
+static bool BoundSameSingleton(const ConstIntBound& a, const ConstIntBound& b) {
+  return a.is_const() && b.is_const() && a.min_value == b.min_value;
 }
 
 /// Check if a CompareResult satisfies a required comparison kind.
@@ -161,7 +184,11 @@ bool Analyzer::CanProve(const ExprPtr& cond) {
   //   check_upper=false: prove min(lhs - rhs) >/>= threshold (Gt/Ge)
   auto TrySymbolicFallback = [this](const ExprPtr& lhs, const ExprPtr& rhs, bool check_upper,
                                     bool strict) -> bool {
-    if (in_int_set_eval_) return false;
+    // The integer set analyzer models mathematical integers, not dtype-width
+    // wrapping. Use its facts only when neither operand can wrap; at the dtype
+    // edges mathematical reasoning can prove a polarity that is false at
+    // INT64_MIN (issue #3128).
+    if (const_int_bound.MayWrap(lhs) || const_int_bound.MayWrap(rhs)) return false;
     IntSetEvalGuard guard(in_int_set_eval_);
     // Standalone CanonicalSimplifier (no parent) for algebraic cancellations like
     // (n-1)-n -> -1. Intentionally parent-less to avoid recursion back into Analyzer.
@@ -191,43 +218,48 @@ bool Analyzer::CanProve(const ExprPtr& cond) {
     return false;
   };
 
-  // Decompose comparison expressions and check via bounds analysis.
+  // Decompose comparison expressions using interval order predicates. Do not
+  // prove ordering by subtracting: the subtraction can wrap at the dtype edge.
   // Fallback chain: const_int_bound -> transitive_cmp -> int_set symbolic.
   if (auto op = As<Lt>(simplified)) {
-    ExprPtr diff = Simplify(MakeSub(op->left_, op->right_));
-    if (const_int_bound(diff).max_value < 0) return true;
+    const auto a = const_int_bound(op->left_);
+    const auto b = const_int_bound(op->right_);
+    if (BoundMustLt(a, b)) return true;
     if (ResultImplies(transitive_cmp.TryCompare(op->left_, op->right_), CompareResult::kLT)) return true;
     return TrySymbolicFallback(op->left_, op->right_, /*check_upper=*/true, /*strict=*/true);
   }
   if (auto op = As<Le>(simplified)) {
-    ExprPtr diff = Simplify(MakeSub(op->left_, op->right_));
-    if (const_int_bound(diff).max_value <= 0) return true;
+    const auto a = const_int_bound(op->left_);
+    const auto b = const_int_bound(op->right_);
+    if (BoundMustLe(a, b)) return true;
     if (ResultImplies(transitive_cmp.TryCompare(op->left_, op->right_), CompareResult::kLE)) return true;
     return TrySymbolicFallback(op->left_, op->right_, /*check_upper=*/true, /*strict=*/false);
   }
   if (auto op = As<Gt>(simplified)) {
-    ExprPtr diff = Simplify(MakeSub(op->left_, op->right_));
-    if (const_int_bound(diff).min_value > 0) return true;
+    const auto a = const_int_bound(op->left_);
+    const auto b = const_int_bound(op->right_);
+    if (BoundMustGt(a, b)) return true;
     if (ResultImplies(transitive_cmp.TryCompare(op->left_, op->right_), CompareResult::kGT)) return true;
     return TrySymbolicFallback(op->left_, op->right_, /*check_upper=*/false, /*strict=*/true);
   }
   if (auto op = As<Ge>(simplified)) {
-    ExprPtr diff = Simplify(MakeSub(op->left_, op->right_));
-    if (const_int_bound(diff).min_value >= 0) return true;
+    const auto a = const_int_bound(op->left_);
+    const auto b = const_int_bound(op->right_);
+    if (BoundMustGe(a, b)) return true;
     if (ResultImplies(transitive_cmp.TryCompare(op->left_, op->right_), CompareResult::kGE)) return true;
     return TrySymbolicFallback(op->left_, op->right_, /*check_upper=*/false, /*strict=*/false);
   }
-  // For a == b: prove a - b == 0
   if (auto op = As<Eq>(simplified)) {
-    ExprPtr diff = Simplify(MakeSub(op->left_, op->right_));
-    if (const_int_bound(diff).is_const(0)) return true;
+    const auto a = const_int_bound(op->left_);
+    const auto b = const_int_bound(op->right_);
+    if (BoundSameSingleton(a, b)) return true;
+    if (BoundDisjoint(a, b)) return false;
     return ResultImplies(transitive_cmp.TryCompare(op->left_, op->right_), CompareResult::kEQ);
   }
-  // For a != b: prove a - b never zero
   if (auto op = As<Ne>(simplified)) {
-    ExprPtr diff = Simplify(MakeSub(op->left_, op->right_));
-    auto bound = const_int_bound(diff);
-    if (bound.min_value > 0 || bound.max_value < 0) return true;
+    const auto a = const_int_bound(op->left_);
+    const auto b = const_int_bound(op->right_);
+    if (BoundDisjoint(a, b)) return true;
     return ResultImplies(transitive_cmp.TryCompare(op->left_, op->right_), CompareResult::kNE);
   }
 
