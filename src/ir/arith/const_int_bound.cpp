@@ -173,65 +173,6 @@ static bool FiniteEndpoint(__int128 value, DataType dtype, int64_t& out) {
   return true;
 }
 
-/// Multiply a one-sided interval by a constant, preserving the one-sided
-/// unbounded endpoint instead of collapsing to the full dtype range.
-static Bound MulByConst(const Bound& b, int64_t c, DataType dtype) {
-  if (c == 0) return {0, 0, false, false, false};
-  const bool b_nonneg = !b.min_unbounded && b.min_value >= 0;
-  const bool b_nonpos = !b.max_unbounded && b.max_value <= 0;
-  if (!b_nonneg && !b_nonpos) return FullDtype(dtype);
-
-  Bound r;
-  r.may_wrap = b.may_wrap || AnyUnbounded(b);
-  auto set_min = [&](bool inf, __int128 value) -> bool {
-    if (inf) {
-      r.min_unbounded = true;
-      r.min_value = Bound::kNegInf;
-      return true;
-    }
-    return FiniteEndpoint(value, dtype, r.min_value);
-  };
-  auto set_max = [&](bool inf, __int128 value) -> bool {
-    if (inf) {
-      r.max_unbounded = true;
-      r.max_value = Bound::kPosInf;
-      return true;
-    }
-    return FiniteEndpoint(value, dtype, r.max_value);
-  };
-
-  if (b_nonneg) {
-    if (c > 0) {
-      if (!set_min(false, static_cast<__int128>(b.min_value) * c)) return FullDtype(dtype);
-      if (!b.max_unbounded && !set_max(false, static_cast<__int128>(b.max_value) * c)) {
-        return FullDtype(dtype);
-      }
-      if (b.max_unbounded) set_max(true, 0);
-    } else {
-      if (!set_max(false, static_cast<__int128>(b.min_value) * c)) return FullDtype(dtype);
-      if (!b.max_unbounded && !set_min(false, static_cast<__int128>(b.max_value) * c)) {
-        return FullDtype(dtype);
-      }
-      if (b.max_unbounded) set_min(true, 0);
-    }
-  } else {
-    if (c > 0) {
-      if (!set_max(false, static_cast<__int128>(b.max_value) * c)) return FullDtype(dtype);
-      if (!b.min_unbounded && !set_min(false, static_cast<__int128>(b.min_value) * c)) {
-        return FullDtype(dtype);
-      }
-      if (b.min_unbounded) set_min(true, 0);
-    } else {
-      if (!set_min(false, static_cast<__int128>(b.max_value) * c)) return FullDtype(dtype);
-      if (!b.min_unbounded && !set_max(false, static_cast<__int128>(b.min_value) * c)) {
-        return FullDtype(dtype);
-      }
-      if (b.min_unbounded) set_max(true, 0);
-    }
-  }
-  return r;
-}
-
 /// A finite interval is usable only if lowering preserves both its endpoints.
 /// Unknown intervals carry no sign/range facts to invalidate. Reject empty
 /// intervals as well instead of deriving signs from inconsistent endpoints.
@@ -357,42 +298,22 @@ class ConstIntBoundAnalyzer::Impl : public ExprFunctor<Bound> {
     auto a = VisitExpr(op->left_);
     auto b = VisitExpr(op->right_);
     const DataType dtype = GetScalarDtype(op);
-    Bound r;
-    r.may_wrap = a.may_wrap || b.may_wrap || AnyUnbounded(a) || AnyUnbounded(b);
-    if (a.min_unbounded || b.min_unbounded) {
-      r.min_unbounded = true;
-      r.min_value = Bound::kNegInf;
-    } else if (!FiniteEndpoint(static_cast<__int128>(a.min_value) + b.min_value, dtype, r.min_value)) {
-      return FullDtype(dtype);
-    }
-    if (a.max_unbounded || b.max_unbounded) {
-      r.max_unbounded = true;
-      r.max_value = Bound::kPosInf;
-    } else if (!FiniteEndpoint(static_cast<__int128>(a.max_value) + b.max_value, dtype, r.max_value)) {
-      return FullDtype(dtype);
-    }
-    return r;
+    // An unbounded operand can combine with the other side to wrap in ways the
+    // endpoint corners do not see; full dtype is the sound result.
+    if (AnyUnbounded(a) || AnyUnbounded(b)) return FullDtype(dtype);
+    return FromExact(static_cast<__int128>(a.min_value) + b.min_value,
+                     static_cast<__int128>(a.max_value) + b.max_value, dtype,
+                     a.may_wrap || b.may_wrap);
   }
 
   Bound VisitExpr_(const SubPtr& op) override {
     auto a = VisitExpr(op->left_);
     auto b = VisitExpr(op->right_);
     const DataType dtype = GetScalarDtype(op);
-    Bound r;
-    r.may_wrap = a.may_wrap || b.may_wrap || AnyUnbounded(a) || AnyUnbounded(b);
-    if (a.min_unbounded || b.max_unbounded) {
-      r.min_unbounded = true;
-      r.min_value = Bound::kNegInf;
-    } else if (!FiniteEndpoint(static_cast<__int128>(a.min_value) - b.max_value, dtype, r.min_value)) {
-      return FullDtype(dtype);
-    }
-    if (a.max_unbounded || b.min_unbounded) {
-      r.max_unbounded = true;
-      r.max_value = Bound::kPosInf;
-    } else if (!FiniteEndpoint(static_cast<__int128>(a.max_value) - b.min_value, dtype, r.max_value)) {
-      return FullDtype(dtype);
-    }
-    return r;
+    if (AnyUnbounded(a) || AnyUnbounded(b)) return FullDtype(dtype);
+    return FromExact(static_cast<__int128>(a.min_value) - b.max_value,
+                     static_cast<__int128>(a.max_value) - b.min_value, dtype,
+                     a.may_wrap || b.may_wrap);
   }
 
   Bound VisitExpr_(const MulPtr& op) override {
@@ -402,11 +323,7 @@ class ConstIntBoundAnalyzer::Impl : public ExprFunctor<Bound> {
     if (a.is_const(0) || b.is_const(0)) return {0, 0, false, false, false};
     if (a.is_const(1)) return b;
     if (b.is_const(1)) return a;
-    if (AnyUnbounded(a) || AnyUnbounded(b)) {
-      if (a.is_const()) return MulByConst(b, a.min_value, dtype);
-      if (b.is_const()) return MulByConst(a, b.min_value, dtype);
-      return FullDtype(dtype);
-    }
+    if (AnyUnbounded(a) || AnyUnbounded(b)) return FullDtype(dtype);
     const __int128 p0 = static_cast<__int128>(a.min_value) * b.min_value;
     const __int128 p1 = static_cast<__int128>(a.min_value) * b.max_value;
     const __int128 p2 = static_cast<__int128>(a.max_value) * b.min_value;
@@ -672,9 +589,12 @@ class ConstIntBoundAnalyzer::Impl : public ExprFunctor<Bound> {
   /// `aiv_id` lets `rows - aiv_id * 8` exceed the tile.
   static Bound BoundFromOpSemantics(const OpPtr& op) {
     if (!op) return Everything();
-    if (IsOp(op, "tile.get_block_idx") || IsOp(op, "tile.get_subblock_idx") ||
-        IsOp(op, "tensor.get_block_idx") || IsOp(op, "tensor.get_subblock_idx")) {
+    if (IsOp(op, "tile.get_block_idx") || IsOp(op, "tensor.get_block_idx")) {
       return {0, Bound::kPosInf, false, true, false};
+    }
+    // The subblock index is the AIV lane under split_aiv: lane 0 or 1.
+    if (IsOp(op, "tile.get_subblock_idx") || IsOp(op, "tensor.get_subblock_idx")) {
+      return {0, 1, false, false, false};
     }
     if (IsOp(op, "tile.get_block_num") || IsOp(op, "tensor.get_block_num")) {
       return {1, Bound::kPosInf, false, true, false};
