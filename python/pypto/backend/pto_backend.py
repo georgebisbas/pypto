@@ -521,10 +521,20 @@ static __aicore__ pto::comm::AsyncEvent pypto_urma_scatter_get(
   if constexpr (Native) {
     using Policy = pto::comm::urma::UrmaCqePolicy;
     using Mode = pto::comm::AsyncSubmitMode;
-    constexpr Policy policies[] = {Policy::OneCqe, Policy::NoCqe, Policy::Final};
-    constexpr Mode modes[] = {Mode::IMMEDIATE, Mode::DEFER, Mode::DEFER_AND_SUBMIT};
-    session.cfg.urma.cqePolicy = policies[policy];
-    session.submitMode = modes[mode];
+    // Conditional chains, deliberately, NOT runtime-indexed constant tables. `policy` and
+    // `mode` are kernel arguments, so a table could not be folded away: CCEC would emit it to
+    // .rodata, and A5 packaging ships .text alone (`runtime/elf_parser.py`). The load
+    // instruction would survive with its operand gone and read whatever lies at that address --
+    // measured as a byte of the orchestration ELF's section-name string table. The transfer
+    // still issues and the data still arrives, so only the completion is wrong: the in-core
+    // WAIT returns false and the communication domain never drains (pypto#3808).
+    // The same rule applies to any future device-side lookup here.
+    session.cfg.urma.cqePolicy = policy == 0   ? Policy::OneCqe
+                                 : policy == 1 ? Policy::NoCqe
+                                               : Policy::Final;
+    session.submitMode = mode == 0   ? Mode::IMMEDIATE
+                         : mode == 1 ? Mode::DEFER
+                                     : Mode::DEFER_AND_SUBMIT;
     session.batchSize = batch_size;
     auto event = pto::comm::TGET_ASYNC<pto::comm::DmaEngine::URMA>(
         destination, source, session, static_cast<uint32_t>(peer));

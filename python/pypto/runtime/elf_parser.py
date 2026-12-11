@@ -32,6 +32,10 @@ PT_NOTE = 4
 NT_GNU_BUILD_ID = 3
 
 # Mach-O Magic Numbers
+# sh_flags bit: the section occupies memory at run time. A loadable section other than .text
+# cannot reach the device, because only .text is packaged into the image.
+SHF_ALLOC = 0x2
+
 MH_MAGIC_64 = 0xFEEDFACF
 
 # Mach-O Load Command types
@@ -195,20 +199,44 @@ def _extract_text_elf64(elf_data: bytes, source_name: str) -> bytes:
     # Extract string table
     strtab = elf_data[shstr_sh_offset : shstr_sh_offset + shstr_sh_size]
 
-    # Find .text section
+    # Find .text, and collect every other loadable section, which the device image cannot
+    # carry. See the error below: a stranded section is a silent wrong-data read on device.
+    text_data: bytes | None = None
+    text_size = 0
+    stranded: list[tuple[str, int]] = []
     for i in range(e_shnum):
         section_offset = e_shoff + i * 64
         sh_name = struct.unpack("<I", elf_data[section_offset : section_offset + 4])[0]
         sh_offset = struct.unpack("<Q", elf_data[section_offset + 24 : section_offset + 32])[0]
         sh_size = struct.unpack("<Q", elf_data[section_offset + 32 : section_offset + 40])[0]
 
+        sh_flags = struct.unpack("<Q", elf_data[section_offset + 8 : section_offset + 16])[0]
         section_name = _extract_cstring(strtab, sh_name)
         if section_name == ".text":
             text_data = elf_data[sh_offset : sh_offset + sh_size]
-            logger.debug(f"Loaded .text section from {source_name} (size: {sh_size} bytes)")
-            return text_data
+            text_size = sh_size
+        elif sh_flags & SHF_ALLOC and sh_size > 0:
+            # Loadable, non-empty, and not .text: the device image cannot carry it.
+            stranded.append((section_name, sh_size))
 
-    raise ValueError(f".text section not found in: {source_name}")
+    if text_data is None:
+        raise ValueError(f".text section not found in: {source_name}")
+
+    if stranded:
+        listed = ", ".join(f"{name} ({size} bytes)" for name, size in stranded)
+        raise ValueError(
+            f"Device image for {source_name} would be incomplete: the kernel needs loadable "
+            f"data outside .text, but only .text is packaged. Stranded section(s): {listed}.\n"
+            f"The instruction referencing such a section survives into the image while the data "
+            f"does not, so the load silently returns whatever occupies that address and the "
+            f"kernel misbehaves at run time rather than failing to build (pypto#3808).\n"
+            f"Fix the kernel source, not this check: the usual cause is a runtime-indexed "
+            f"constant table (an enum mapping, a jump table, a string literal) in device code. "
+            f"Rewrite it as a conditional chain so the values stay in the instruction stream."
+        )
+
+    logger.debug(f"Loaded .text section from {source_name} (size: {text_size} bytes)")
+    return text_data
 
 
 def _extract_text_macho64(data: bytes, source_name: str) -> bytes:
