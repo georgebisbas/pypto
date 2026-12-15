@@ -61,7 +61,9 @@ pypto_install_copy() {
 
 pypto_install_helpers() {
     local helper
-    local programs=(pypto-build pypto-doctor pypto-update.sh pypto-setup.sh pypto-install-ptoas.sh)
+    # `git` shadows /usr/bin/git on PATH so root cannot leave root-owned
+    # metadata in a bind-mounted checkout; see docker/scripts/git.
+    local programs=(pypto-build pypto-doctor pypto-update.sh pypto-setup.sh pypto-install-ptoas.sh git)
     local libraries=(pypto-activate.sh pypto-owner.sh pypto-venv.sh)
     for helper in "${programs[@]}" "${libraries[@]}"; do
         [ -r "$here/$helper" ] || { echo "Missing checkout helper $here/$helper" >&2; return 1; }

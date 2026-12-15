@@ -1,0 +1,71 @@
+#!/bin/bash
+# Copyright (c) PyPTO Contributors.
+# This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+# CANN Open Software License Agreement Version 2.0 (the "License").
+# Please refer to the License for details. You may not use this file except in compliance with the License.
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+# INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+# See LICENSE in the root of the software repository for the full text of the License.
+# -----------------------------------------------------------------------------------------------------------
+
+# A `git` that cannot leave root-owned metadata in a bind-mounted checkout.
+#
+# The dev container deliberately runs as root so device diagnostics, the image
+# venv and /opt/pypto writes keep their privileges; pypto-owner.sh exists to drop
+# to the checkout's owner only for commands that write into the bind mount. That
+# boundary covers the shipped helpers, but not git typed at the shell. A single
+# `git submodule update --init` as root leaves .git/modules, FETCH_HEAD and the
+# submodule worktrees owned by root in the developer's own checkout: afterwards
+# the host account cannot fetch, update submodules or even run `git status`
+# there ("detected dubious ownership", then EACCES), and only `sudo chown`
+# repairs it. This shim routes git through the same boundary.
+#
+# The decision is made on the directory git will actually touch, not on a fixed
+# checkout path, because pypto_as_checkout_owner is a no-op when that directory
+# is root-owned. The image's own /workspace clones therefore keep running as
+# root, while a bind-mounted host checkout gets that host user's uid.
+#
+# $PATH puts ${PYPTO_HOME}/bin ahead of /usr/bin, so this file shadows git for
+# interactive shells and for anything they launch. Call the real binary by
+# absolute path; resolving it through $PATH would re-enter this script.
+
+set -u
+
+GIT_BINARY=/usr/bin/git
+OWNER_LIB="${PYPTO_HOME:-/opt/pypto}/bin/pypto-owner.sh"
+
+# `git -C <dir>` moves the operation out of $PWD, and repeated -C compose
+# relative to one another. Replay them over a copy so the real argument list
+# reaches git untouched.
+args=("$@")
+argc=${#args[@]}
+target="$PWD"
+i=0
+while [ "$i" -lt "$argc" ]; do
+    case "${args[$i]}" in
+        -C)
+            [ $((i + 1)) -lt "$argc" ] || break
+            case "${args[$((i + 1))]}" in
+                /*) target="${args[$((i + 1))]}" ;;
+                *) target="$target/${args[$((i + 1))]}" ;;
+            esac
+            i=$((i + 2))
+            ;;
+        # Global options that take a separate value, stepped over so the value
+        # is never mistaken for the subcommand that ends the global-option run.
+        -c | --namespace | --git-dir | --work-tree | --exec-path) i=$((i + 2)) ;;
+        -*) i=$((i + 1)) ;;
+        *) break ;;
+    esac
+done
+
+if [ ! -r "$OWNER_LIB" ] || [ ! -d "$target" ]; then
+    exec "$GIT_BINARY" "$@"
+fi
+
+# shellcheck source=docker/scripts/pypto-owner.sh
+. "$OWNER_LIB"
+
+# Preserve git's exit status: callers distinguish 0/1 (`git diff --quiet`) from
+# the error codes, so this must not be collapsed by `set -e` or a trailing cmd.
+pypto_as_checkout_owner "$target" "$GIT_BINARY" "$@"

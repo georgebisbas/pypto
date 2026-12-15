@@ -98,10 +98,10 @@ COPY toolchain/versions.env build-constraints.txt ${PYPTO_HOME}/toolchain/
 COPY docker/scripts/pypto-owner.sh docker/scripts/pypto-venv.sh \
      docker/scripts/pypto-activate.sh docker/scripts/pypto-build docker/scripts/pypto-doctor \
      docker/scripts/pypto-update.sh docker/scripts/pypto-setup.sh \
-     docker/scripts/pypto-install-ptoas.sh ${PYPTO_HOME}/bin/
+     docker/scripts/pypto-install-ptoas.sh docker/scripts/git ${PYPTO_HOME}/bin/
 RUN chmod 0755 "$PYPTO_HOME/bin/pypto-build" "$PYPTO_HOME/bin/pypto-doctor" \
       "$PYPTO_HOME/bin/pypto-update.sh" "$PYPTO_HOME/bin/pypto-setup.sh" \
-      "$PYPTO_HOME/bin/pypto-install-ptoas.sh" \
+      "$PYPTO_HOME/bin/pypto-install-ptoas.sh" "$PYPTO_HOME/bin/git" \
  && chmod 0644 "$PYPTO_HOME/bin/pypto-activate.sh" "$PYPTO_HOME/bin/pypto-venv.sh" \
  && TORCH_VERSION="$TORCH_VERSION" "$PYPTO_HOME/bin/pypto-setup.sh"
 
