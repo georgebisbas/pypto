@@ -56,6 +56,7 @@ See [Async transfer validation](distributed_async.md) for the supported transfer
 | Operation | Result |
 | --------- | ------ |
 | `pld.system.make_session(comm_ctx, *, engine=pld.CommEngine.URMA)` | A peer-independent `pl.AsyncSession` for this AIV and workspace |
+| `pld.system.set_session_config(s, *, cqe_policy=None, submit_mode=None, batch_size=None)` | Statement equivalent to `s.set_config(...)`. Replace the policy in place without publishing requests. |
 | `pld.tensor.put_async_event(dst, peer, src, *, session)` | `(dst_after, event)` where `dst_after` aliases the remote destination window |
 | `pld.tensor.get_async_event(dst, peer, src, *, session)` | `(dst_after, event)` where `dst_after` aliases the local destination |
 | `pld.tile.get_async(dst, peer, src, session, *, cqe_policy=None, submit_mode=None, batch_size=None)` | `(dst_after, event)`, where `dst_after` aliases the local destination. `dst` may be ordinary GM or a window in any domain. Build the session from the source window's context. |
@@ -81,7 +82,10 @@ argument naming the submitting session.
 - `defer_wait_event(event)` lets Simpler register completion with the issuing task.
   Dependent tasks can use the result after that task retires.
 
-Tensor events use the default submission policy. Pass `session=s` on the transfer. For per-call queue or CQE controls, use the Tile API.
+Pass `session=s` on Tensor transfers. Each submission reads the current policy of `s`.
+A setter through any alias excludes the session from reuse by the compiler, even after a reset.
+Tile controls override the session for one post. Only an implicit default submission can use
+`defer_wait_event`. See [session policy](distributed_async.md#session-policy).
 
 One session can fetch from different peers. In the example below, both GET events are consumed by `defer_wait_event`, so Simpler registers their completion with the issuing task. Dependent tasks can consume both destinations after that task retires.
 

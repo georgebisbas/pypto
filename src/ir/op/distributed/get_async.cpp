@@ -209,14 +209,7 @@ REGISTER_OP("pld.tile.get_async")
     .f_deduce_type([](const std::vector<ExprPtr>& args, const comm_op::Kwargs& kwargs) -> TypePtr {
       const std::string name = "pld.tile.get_async";
       CHECK(args.size() == 4) << name << " requires (dst, peer, src, session)";
-      int policy = GetKwargOr<int>(kwargs, "cqe_policy", 0);
-      int mode = GetKwargOr<int>(kwargs, "submit_mode", 0);
-      CHECK(policy >= 0 && policy <= static_cast<int>(UrmaCqePolicy::Final)) << "invalid cqe_policy";
-      CHECK(mode >= 0 && mode <= static_cast<int>(AsyncSubmitMode::DeferAndSubmit)) << "invalid submit_mode";
-      // An omitted threshold uses the backend default, which is positive in every mode.
-      int batch_size = GetKwargOr<int>(kwargs, "batch_size", 1);
-      CHECK(batch_size >= 0 && (mode == 0 || batch_size > 0))
-          << "batch_size must be nonnegative and nonzero for deferred submission";
+      comm_op::ValidateSubmissionControls(kwargs, name);
       ValidateGetEndpoints(args, name, true);
       CHECK(IsA<AsyncSessionType>(args[3]->GetType())) << name << " expects an AsyncSession";
       return std::make_shared<TupleType>(std::vector<TypePtr>{args[0]->GetType(), GetAsyncEventType()});

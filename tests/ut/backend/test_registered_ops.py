@@ -58,6 +58,7 @@ def test_backend_inventory_preserves_architecture_exclusions():
             "tile.tpush_to_aiv_direct",
             "tile.mark_remote_written",
             "pld.system.make_session",
+            "pld.system.set_session_config",
             "pld.system.defer_wait_event",
             "pld.system.wait_event",
             "pld.tile.get_async",

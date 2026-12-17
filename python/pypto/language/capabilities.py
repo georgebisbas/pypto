@@ -167,6 +167,7 @@ def _register_contracts() -> None:
         "tile.get_async",
         "tile.put_async",
         "system.make_session",
+        "system.set_session_config",
         "system.wait_event",
         "system.defer_wait_event",
         "tensor.indexed_all_to_all_v",

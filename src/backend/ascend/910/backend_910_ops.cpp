@@ -49,6 +49,7 @@ static const bool kOpsRegistered = [] {
                   "tile.tpush_to_aiv_direct",
                   "tile.mark_remote_written",
                   "pld.system.make_session",
+                  "pld.system.set_session_config",
                   "pld.system.defer_wait_event",
                   "pld.system.wait_event",
                   "pld.tile.put_async",

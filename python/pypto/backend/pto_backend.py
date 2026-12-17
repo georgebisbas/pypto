@@ -453,8 +453,18 @@ static __aicore__ void pypto_urma_fail(AsyncCtx& ctx, int32_t code) {
 _URMA_SESSION_ADAPTER = """\
 #if defined(PTO_URMA_SUPPORTED)
 extern "C" {
-// A native GET can change these policies on the same mutable session. Both
-// Simpler and a waitable Gather PUT need an immediate request with its own CQE.
+// Change policy in place. The queue cursor and staged prefix belong to the session.
+static __aicore__ void pypto_urma_set_session_config(
+    pto::comm::AsyncSession& session, uint32_t policy, uint32_t mode, uint32_t batch_size) {
+  using Policy = pto::comm::urma::UrmaCqePolicy;
+  using Mode = pto::comm::AsyncSubmitMode;
+  // A5 kernels ship .text only. Indexed constant tables can require .rodata (#3808).
+  session.cfg.urma.cqePolicy =
+      policy == 0 ? Policy::OneCqe : policy == 1 ? Policy::NoCqe : Policy::Final;
+  session.submitMode = mode == 0 ? Mode::IMMEDIATE : mode == 1 ? Mode::DEFER : Mode::DEFER_AND_SUBMIT;
+  session.batchSize = batch_size;
+}
+
 static __aicore__ void pypto_urma_set_deferred_defaults(pto::comm::AsyncSession& session) {
   session.cfg.urma.cqePolicy = pto::comm::urma::UrmaCqePolicy::OneCqe;
   session.submitMode = pto::comm::AsyncSubmitMode::IMMEDIATE;
@@ -489,10 +499,9 @@ struct alignas(64) PyptoScatterDescriptors {};
 static_assert(sizeof(PyptoScatterDescriptors) == 64);
 
 template <bool Native, typename T>
-static __aicore__ pto::comm::AsyncEvent pypto_urma_scatter_get(
+static __aicore__ pto::comm::AsyncEvent pypto_urma_submit_get(
     __gm__ int64_t* raw_args, __gm__ int64_t* comm_raw, pto::comm::AsyncSession& session,
-    __gm__ uint8_t* scratch, __gm__ T* dst, __gm__ T* src, int64_t nbytes, int64_t peer,
-    uint32_t policy, uint32_t mode, uint32_t batch_size) {
+    __gm__ uint8_t* scratch, __gm__ T* dst, __gm__ T* src, int64_t nbytes, int64_t peer) {
   AsyncCtx async = get_async_ctx(raw_args);
   // The builder already published the error for an invalid session.
   if (!session.valid) return pto::comm::AsyncEvent::Failed(pto::comm::DmaEngine::URMA);
@@ -519,13 +528,6 @@ static __aicore__ pto::comm::AsyncEvent pypto_urma_scatter_get(
   // The one-segment DSL operation maps to this ISA revision's contiguous GET.
   // Only the deferred path registers completion with the enclosing Simpler task.
   if constexpr (Native) {
-    using Policy = pto::comm::urma::UrmaCqePolicy;
-    using Mode = pto::comm::AsyncSubmitMode;
-    constexpr Policy policies[] = {Policy::OneCqe, Policy::NoCqe, Policy::Final};
-    constexpr Mode modes[] = {Mode::IMMEDIATE, Mode::DEFER, Mode::DEFER_AND_SUBMIT};
-    session.cfg.urma.cqePolicy = policies[policy];
-    session.submitMode = modes[mode];
-    session.batchSize = batch_size;
     auto event = pto::comm::TGET_ASYNC<pto::comm::DmaEngine::URMA>(
         destination, source, session, static_cast<uint32_t>(peer));
     if (event.postFailed) pypto_urma_fail(async, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
@@ -535,6 +537,28 @@ static __aicore__ pto::comm::AsyncEvent pypto_urma_scatter_get(
   send_request_entry(async, UrmaTget(destination, source, session.contextGm,
                                     static_cast<uint32_t>(peer)), session);
   return {};
+}
+
+template <bool Native, bool RestorePolicy = false, typename T>
+static __aicore__ pto::comm::AsyncEvent pypto_urma_scatter_get(
+    __gm__ int64_t* raw_args, __gm__ int64_t* comm_raw, pto::comm::AsyncSession& session,
+    __gm__ uint8_t* scratch, __gm__ T* dst, __gm__ T* src, int64_t nbytes, int64_t peer,
+    uint32_t policy, uint32_t mode, uint32_t batch_size) {
+  if constexpr (Native) {
+    // Legacy Tile controls apply to just this post, even on a configured handle.
+    const auto saved_policy = session.cfg.urma.cqePolicy;
+    const auto saved_mode = session.submitMode;
+    const auto saved_batch = session.batchSize;
+    pypto_urma_set_session_config(session, policy, mode, batch_size);
+    auto event = pypto_urma_submit_get<true>(raw_args, comm_raw, session, scratch, dst, src, nbytes, peer);
+    if constexpr (RestorePolicy) {
+      session.cfg.urma.cqePolicy = saved_policy;
+      session.submitMode = saved_mode;
+      session.batchSize = saved_batch;
+    }
+    return event;
+  }
+  return pypto_urma_submit_get<false>(raw_args, comm_raw, session, scratch, dst, src, nbytes, peer);
 }
 #endif
 """
@@ -548,11 +572,10 @@ struct alignas(64) PyptoGatherDescriptors {
 };
 static_assert(sizeof(PyptoGatherDescriptors) == 64);
 
-template <bool Native = false, typename T>
-static __aicore__ pto::comm::AsyncEvent pypto_urma_gather_put(
+template <bool Native, typename T>
+static __aicore__ pto::comm::AsyncEvent pypto_urma_submit_put(
     __gm__ int64_t* raw_args, __gm__ int64_t* comm_raw, pto::comm::AsyncSession& session,
-    __gm__ uint8_t* scratch, __gm__ T* dst, __gm__ T* src, int64_t nbytes, int64_t peer,
-    uint32_t policy, uint32_t mode, uint32_t batch_size) {
+    __gm__ uint8_t* scratch, __gm__ T* dst, __gm__ T* src, int64_t nbytes, int64_t peer) {
   AsyncCtx async = get_async_ctx(raw_args);
   // The builder already published the error for an invalid session.
   if (!session.valid) return pto::comm::AsyncEvent::Failed(pto::comm::DmaEngine::URMA);
@@ -584,16 +607,6 @@ static __aicore__ pto::comm::AsyncEvent pypto_urma_gather_put(
   // Each completion has a single owner. A native wait consumes the ISA event
   // directly, so it must not also be registered with the task.
   if constexpr (Native) {
-    using Policy = pto::comm::urma::UrmaCqePolicy;
-    using Mode = pto::comm::AsyncSubmitMode;
-    // Map controls with conditional expressions instead of constexpr lookup
-    // tables: A5 packaging ships .text only, so a table read from .rodata yields
-    // garbage (#3808).
-    session.cfg.urma.cqePolicy =
-        policy == 0 ? Policy::OneCqe : policy == 1 ? Policy::NoCqe : Policy::Final;
-    session.submitMode =
-        mode == 0 ? Mode::IMMEDIATE : mode == 1 ? Mode::DEFER : Mode::DEFER_AND_SUBMIT;
-    session.batchSize = batch_size;
     auto event = pto::comm::TPUT_ASYNC<pto::comm::DmaEngine::URMA>(
         destination, &desc.source, 1, session, static_cast<uint32_t>(peer));
     if (event.postFailed) pypto_urma_fail(async, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
@@ -602,6 +615,28 @@ static __aicore__ pto::comm::AsyncEvent pypto_urma_gather_put(
   pypto_urma_set_deferred_defaults(session);
   send_request_entry(async, UrmaTput(destination, &desc.source, 1, static_cast<uint32_t>(peer)), session);
   return {};
+}
+
+template <bool Native = false, bool RestorePolicy = false, typename T>
+static __aicore__ pto::comm::AsyncEvent pypto_urma_gather_put(
+    __gm__ int64_t* raw_args, __gm__ int64_t* comm_raw, pto::comm::AsyncSession& session,
+    __gm__ uint8_t* scratch, __gm__ T* dst, __gm__ T* src, int64_t nbytes, int64_t peer,
+    uint32_t policy, uint32_t mode, uint32_t batch_size) {
+  if constexpr (Native) {
+    // Legacy Tile controls apply to just this post, even on a configured handle.
+    const auto saved_policy = session.cfg.urma.cqePolicy;
+    const auto saved_mode = session.submitMode;
+    const auto saved_batch = session.batchSize;
+    pypto_urma_set_session_config(session, policy, mode, batch_size);
+    auto event = pypto_urma_submit_put<true>(raw_args, comm_raw, session, scratch, dst, src, nbytes, peer);
+    if constexpr (RestorePolicy) {
+      session.cfg.urma.cqePolicy = saved_policy;
+      session.submitMode = saved_mode;
+      session.batchSize = saved_batch;
+    }
+    return event;
+  }
+  return pypto_urma_submit_put<false>(raw_args, comm_raw, session, scratch, dst, src, nbytes, peer);
 }
 #endif
 """
@@ -1021,6 +1056,7 @@ _URMA_GET_ASYNC_OP = _ir_core.get_op("pld.tensor.get_async").name
 _URMA_SCATTER_OP = _ir_core.get_op("pld.tile.get_async").name
 _URMA_GATHER_OP = _ir_core.get_op("pld.tile.put_async").name
 _URMA_SESSION_OP = _ir_core.get_op("pld.system.make_session").name
+_URMA_CONFIG_OP = _ir_core.get_op("pld.system.set_session_config").name
 # Canonicalize before collecting dtype pairs. Mixed Tensor/Tile kernels must
 # emit each C++ adapter definition only once per dtype and completion path.
 _URMA_EVENT_ADAPTERS = {
@@ -1117,13 +1153,13 @@ def _uses_urma_transfer(func: _ir_core.Function) -> bool:
     return _backend_core.analyze_ascend_kernel_abi(func).uses_urma_transfer
 
 
-def _collect_urma_transfer_dtypes(func: _ir_core.Function) -> set[tuple[str, _DataType, bool]]:
-    """Collect the op, element type and native-submission flag for each required wrapper."""
+def _collect_urma_transfer_dtypes(func: _ir_core.Function) -> set[tuple[str, _DataType, bool, bool]]:
+    """Collect the op, element type and native and session-policy flags for each required wrapper."""
 
     class _UrmaFinder(_ir_core.IRVisitor):
         def __init__(self) -> None:
             super().__init__()
-            self.pairs: set[tuple[str, _DataType, bool]] = set()
+            self.pairs: set[tuple[str, _DataType, bool, bool]] = set()
 
         def visit_call(self, op: _ir_core.Call) -> None:
             ir_op = getattr(op, "op", None)
@@ -1133,7 +1169,8 @@ def _collect_urma_transfer_dtypes(func: _ir_core.Function) -> set[tuple[str, _Da
                     endpoint = op.args[0].type
                     if isinstance(endpoint, _ir_core.TensorType):
                         native = name in _URMA_TILE_OPS and op.attrs.get("completion_mode") == "wait"
-                        self.pairs.add((name, endpoint.dtype, native))
+                        configured = native and bool(op.attrs.get("uses_session_config")) and not op.kwargs
+                        self.pairs.add((name, endpoint.dtype, native, configured))
             super().visit_call(op)
 
     finder = _UrmaFinder()
@@ -1152,10 +1189,12 @@ def _generate_urma_transfer_adapter(*functions: _ir_core.Function) -> str:
     parts: list[str] = []
     if any(_function_uses_ops(func, frozenset({_URMA_SESSION_OP})) for func in functions):
         parts.append(_URMA_SESSION_ADAPTER)
+    # Only a legacy override in a kernel with a setter can shadow persistent state.
+    restore = any(_function_uses_ops(func, frozenset({_URMA_CONFIG_OP})) for func in functions)
     wrappers: list[str] = []
     scatter_wrappers: list[str] = []
     gather_wrappers: list[str] = []
-    for name, dtype, native in sorted(pairs, key=lambda item: (item[0], str(item[1]), item[2])):
+    for name, dtype, native, configured in sorted(pairs, key=lambda item: (item[0], str(item[1]), item[2:])):
         suffix = _codegen_core.data_type_to_mlir(dtype)
         if name in _URMA_TILE_OPS:
             suffix = suffix.removeprefix("!pto.")
@@ -1164,17 +1203,24 @@ def _generate_urma_transfer_adapter(*functions: _ir_core.Function) -> str:
         cpp_type = dtype.to_c_type_string()
         if name in _URMA_TILE_OPS:
             result = "pto::comm::AsyncEvent" if native else "void"
-            options = ", uint32_t policy, uint32_t mode, uint32_t batch_size" if native else ""
+            is_put = name == _URMA_GATHER_OP
+            typed_wrappers = gather_wrappers if is_put else scatter_wrappers
+            direction = "put" if is_put else "get"
+            options = ""
             args = "args, comm, session, scratch, dst, src, bytes, peer"
-            args += ", policy, mode, batch_size" if native else ", 0, 0, UINT32_MAX"
-            if name == _URMA_GATHER_OP:
-                typed_wrappers = gather_wrappers
-                symbol = "pypto_urma_native_put" if native else "pypto_urma_gather_put"
-                helper = "return pypto_urma_gather_put<true>" if native else "pypto_urma_gather_put"
+            if configured:
+                symbol = f"pypto_urma_session_{direction}"
+                helper = f"return pypto_urma_submit_{direction}<true>"
             else:
-                typed_wrappers = scatter_wrappers
-                symbol = "pypto_urma_native_get" if native else "pypto_urma_scatter_get"
-                helper = "return pypto_urma_scatter_get<true>" if native else "pypto_urma_scatter_get<false>"
+                legacy = "pypto_urma_gather_put" if is_put else "pypto_urma_scatter_get"
+                symbol = f"pypto_urma_native_{direction}" if native else legacy
+                if native:
+                    helper = f"return {legacy}<true, true>" if restore else f"return {legacy}<true>"
+                    options = ", uint32_t policy, uint32_t mode, uint32_t batch_size"
+                    args += ", policy, mode, batch_size"
+                else:
+                    helper = legacy if is_put else f"{legacy}<false>"
+                    args += ", 0, 0, UINT32_MAX"
             typed_wrappers.append(
                 f'extern "C" {{ static __aicore__ {result} {symbol}_{suffix}(\n'
                 "    __gm__ int64_t* args, __gm__ int64_t* comm, pto::comm::AsyncSession& session,\n"

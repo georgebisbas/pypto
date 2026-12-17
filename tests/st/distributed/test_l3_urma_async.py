@@ -2135,7 +2135,8 @@ class TestL3UrmaAsyncChunking:
             )
 
 
-def _build_controlled_put(*, nocqe_prefix: bool):
+def _build_controlled_put(*, nocqe_prefix: bool, row_loop: bool = False, configured: bool = False):
+    row = SIZE // 16
     quarter = SIZE // 4
     half = SIZE // 2
 
@@ -2171,7 +2172,48 @@ def _build_controlled_put(*, nocqe_prefix: bool):
         session = pld.system.make_session(ctx)
         flat_src = pl.tensor.view(inp, [SIZE])
         flat_dst = pl.tensor.view(data, [2 * SIZE])
-        if nocqe_prefix:
+        if row_loop:
+            # Compare the same 15 + 1 publication schedule on one peer and jetty.
+            # The last row carries the Final payload and covers the preceding prefix.
+            if configured:
+                session.set_config(
+                    cqe_policy=pld.UrmaCqePolicy.NoCqe, submit_mode=pld.AsyncSubmitMode.Defer, batch_size=16
+                )
+            for index in pl.range(15):
+                src = pl.tensor.view(flat_src, [row], offsets=[index * row])
+                dst = pl.tensor.view(flat_dst, [row], offsets=[SIZE + index * row])
+                if configured:
+                    pld.tensor.put_async_event(dst, peer, src, session=session)
+                else:
+                    pld.tile.put_async(
+                        dst,
+                        peer,
+                        src,
+                        session,
+                        cqe_policy=pld.UrmaCqePolicy.NoCqe,
+                        submit_mode=pld.AsyncSubmitMode.Defer,
+                        batch_size=16,
+                    )
+            src_final = pl.tensor.view(flat_src, [row], offsets=[15 * row])
+            dst_final = pl.tensor.view(flat_dst, [row], offsets=[SIZE + 15 * row])
+            if configured:
+                session.set_config(
+                    cqe_policy=pld.UrmaCqePolicy.Final, submit_mode=pld.AsyncSubmitMode.DeferAndSubmit
+                )
+                _, event = pld.tensor.put_async_event(dst_final, peer, src_final, session=session)
+            else:
+                _, event = pld.tile.put_async(
+                    dst_final,
+                    peer,
+                    src_final,
+                    session,
+                    cqe_policy=pld.UrmaCqePolicy.Final,
+                    submit_mode=pld.AsyncSubmitMode.DeferAndSubmit,
+                )
+            ok = pld.system.wait_event(event)
+            if not ok:
+                scratch = pl.store(pl.tile.full([1, SIZE], dtype=pl.FP32, value=-1.0), [0, 0], scratch)
+        elif nocqe_prefix:
             # Keep the prefix and Final on the same session and peer so the Final
             # covers this queue's NoCqe writes. With batch_size omitted, the prefix
             # stays staged until DeferAndSubmit publishes it with the last quarter.
@@ -2261,7 +2303,7 @@ def _build_controlled_put(*, nocqe_prefix: bool):
     return host_orch
 
 
-def _build_controlled_get(*, nocqe_prefix: bool):
+def _build_controlled_get(*, nocqe_prefix: bool, configured: bool = False):
     quarter = SIZE // 4
     half = SIZE // 2
     rank_stride = float(SIZE)
@@ -2307,14 +2349,22 @@ def _build_controlled_get(*, nocqe_prefix: bool):
             # Both calls target the same peer and default single jetty. Only the second threshold publishes.
             left = pl.tensor.view(flat_dst, [half], offsets=[0])
             first = pl.tensor.view(flat_src, [half], offsets=[0])
-            _, e1 = pld.tile.get_async(
-                left, peer, first, session, submit_mode=pld.AsyncSubmitMode.Defer, batch_size=8
-            )
+            if configured:
+                session.set_config(submit_mode=pld.AsyncSubmitMode.Defer, batch_size=8)
+                _, e1 = pld.tensor.get_async_event(left, peer, first, session=session)
+            else:
+                _, e1 = pld.tile.get_async(
+                    left, peer, first, session, submit_mode=pld.AsyncSubmitMode.Defer, batch_size=8
+                )
             right = pl.tensor.view(flat_dst, [half], offsets=[half])
             second = pl.tensor.view(flat_src, [half], offsets=[half])
-            _, e2 = pld.tile.get_async(
-                right, peer, second, session, submit_mode=pld.AsyncSubmitMode.Defer, batch_size=2
-            )
+            if configured:
+                session.set_config(submit_mode=pld.AsyncSubmitMode.Defer, batch_size=2)
+                _, e2 = pld.tensor.get_async_event(right, peer, second, session=session)
+            else:
+                _, e2 = pld.tile.get_async(
+                    right, peer, second, session, submit_mode=pld.AsyncSubmitMode.Defer, batch_size=2
+                )
             ok1 = pld.system.wait_event(e1)
             ok2 = pld.system.wait_event(e2)
             if not ok1:
@@ -2457,8 +2507,10 @@ def _build_local_async(case: str, gather_pattern: str = "store"):
             return pld.tensor.get_async(scratch, peer, data)
 
     fetch_local = (
-        _build_controlled_get(nocqe_prefix=case == "scatter_get_nocqe_final")
-        if case in ("scatter_get_nocqe_final", "scatter_get_batch_commit")
+        _build_controlled_get(
+            nocqe_prefix=case == "scatter_get_nocqe_final", configured=case == "session_get_batch_commit"
+        )
+        if case in ("scatter_get_nocqe_final", "scatter_get_batch_commit", "session_get_batch_commit")
         else get_local
     )
 
@@ -2577,6 +2629,7 @@ def _build_local_async(case: str, gather_pattern: str = "store"):
         "scatter_get_plain_dst": chip_get,
         "scatter_get_nocqe_final": chip_get,
         "scatter_get_batch_commit": chip_get,
+        "session_get_batch_commit": chip_get,
         "gather_put_registered_src": chip_gather_put,
         "gather_put_plain_src": chip_gather_put,
     }[case]
@@ -2658,6 +2711,7 @@ _SCRATCH_DST_CASES = (
     "scatter_get_plain_dst",
     "scatter_get_nocqe_final",
     "scatter_get_batch_commit",
+    "session_get_batch_commit",
 )
 
 
@@ -2701,7 +2755,7 @@ def test_plain_local_async_endpoint(test_config, device_ids, case):
 @pytest.mark.platforms("a5", reason="URMA async transfers require the A5 backend")
 @pytest.mark.parametrize(
     "case",
-    ["gather_put_nocqe_final", "gather_put_batch_commit"],
+    ["gather_put_nocqe_final", "gather_put_batch_commit", "session_put_rows", "tile_put_rows"],
 )
 def test_controlled_gather_put(test_config, device_ids, case):
     """Controlled Gather PUT: NoCqe/Final commit and deferred batch publication.
@@ -2714,7 +2768,11 @@ def test_controlled_gather_put(test_config, device_ids, case):
     inputs = torch.arange(2 * SIZE, dtype=torch.float32).reshape(2, 1, SIZE)
     status = torch.zeros_like(inputs)
     outputs = torch.zeros_like(inputs)
-    compiled = _build_controlled_put(nocqe_prefix=case == "gather_put_nocqe_final").compile(
+    compiled = _build_controlled_put(
+        nocqe_prefix=case == "gather_put_nocqe_final",
+        row_loop=case in ("session_put_rows", "tile_put_rows"),
+        configured=case == "session_put_rows",
+    ).compile(
         inputs,
         status,
         outputs,
