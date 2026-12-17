@@ -495,7 +495,9 @@ void AsyncHandleChecker::CheckAsyncOperands(const CallPtr& op) {
       mismatch("requires an explicit session from pld.system.make_session");
     } else if (submit->args_.size() == 4 &&
                definitions_.Resolve(submit->args_[3]).identity != session.identity) {
-      mismatch("requires the same session that submitted the transfer");
+      mismatch("requires the same session that submitted the transfer (submitted on " +
+               definitions_.DescribeSession(submit->args_[3]) + ", got " +
+               definitions_.DescribeSession(op->args_[1]) + ")");
     }
   }
 }
@@ -1113,11 +1115,9 @@ std::unordered_set<const Var*> CollectDeferredEventTransfers(const StmtPtr& body
   auto [deferred, diagnostics] = RunAsyncHandleChecker(body);
   if (!diagnostics.empty()) {
     const auto& diag = diagnostics.front();
-    // INTERNAL_, not CHECK_: the only production caller is MaterializeAsyncSessions, which
-    // runs after AsyncHandleProvenance has been verified, so a surviving handle defect is a
-    // compiler bug. A caller that may see unverified input takes ClassifyEventTransfers and
-    // reports the same diagnostics instead of raising.
-    INTERNAL_CHECK_SPAN(false, diag.span) << diag.message;
+    // Automatic property verification is optional. A standalone pass or a
+    // pipeline with verification disabled can still see an invalid user pair.
+    CHECK_SPAN(false, diag.span) << diag.message;
   }
   return std::move(deferred);
 }
