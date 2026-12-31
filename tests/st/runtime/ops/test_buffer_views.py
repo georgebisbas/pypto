@@ -100,6 +100,47 @@ def test_public_buffer_views(case_run, request):
         assert (" addr = " in text) == (case_run.case.get_memory_planner() != passes.MemoryPlanner.PTOAS)
 
 
+@pl.jit
+def _reciprocal_view(x: pl.Tensor, out: pl.Out[pl.Tensor]):
+    # A reshape can share its source, but the reciprocal must read and write disjoint storage.
+    with pl.at(level=pl.Level.CORE_GROUP):
+        tile = pl.load(x, [0, 0], [8, 8])
+        view = pl.tile.reshape(tile, [64, 1])
+        result = pl.tile.recip(view)
+        reshaped = pl.tile.reshape(result, [8, 8])
+        pl.store(reshaped, [0, 0], out)
+    return out
+
+
+def _reciprocal_input() -> torch.Tensor:
+    return torch.linspace(0.25, 1.25, 64).reshape(8, 8)
+
+
+@st.cases(
+    *[
+        pytest.param(
+            st.case(
+                _reciprocal_view,
+                inputs={
+                    "x": st.tensor((8, 8), torch.float32, init=_reciprocal_input),
+                    "out": st.full((8, 8), -777.0, torch.float32),
+                },
+                name=f"reciprocal_view_{planner.name.lower()}_{enabled}",
+                golden=lambda tensors: tensors["x"].reciprocal(),
+                rtol=1e-4,
+                atol=1e-5,
+            ),
+            marks=pytest.mark.compile(memory_planner=planner, enable_buffer_ir=enabled),
+        )
+        for planner in (passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP)
+        for enabled in (True, False)
+    ]
+)
+@pytest.mark.platforms("a2a3", "a2a3sim", reason="Exercise both in-tree allocation planners on A2/A3.")
+def test_reciprocal_view(case_run) -> None:
+    case_run.assert_passed()
+
+
 @pl.jit.incore
 def _static_windows_kernel(source: pl.Tensor, out: pl.InOut[pl.Tensor]):
     whole = pl.load(source, [0, 0], [64, 64])

@@ -49,7 +49,15 @@ AllocationSharingGroups::AllocationSharingGroups(std::vector<std::vector<VarPtr>
     if (group.size() < 2) continue;
     LOG_DEBUG << "MemRef sharing group: " << group.size() << " variables share same MemRef";
     const size_t id = groups_.size();
-    for (const auto& member : group) group_ids_.emplace(member.get(), id);
+    for (const auto& member : group) {
+      INTERNAL_CHECK(member != nullptr) << "Internal error: Null allocation sharing group member";
+      // A repeated definition in the same list keeps its representative. A second list would
+      // make its members disagree about which interval owns a forbidden-alias constraint.
+      const auto [it, inserted] = group_ids_.emplace(member.get(), id);
+      INTERNAL_CHECK_SPAN(inserted || it->second == id, member->span_)
+          << "Internal error: Variable " << member->name_hint_
+          << " belongs to multiple allocation sharing groups";
+    }
     groups_.push_back(std::move(group));
   }
 }

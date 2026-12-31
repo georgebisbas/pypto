@@ -385,7 +385,10 @@ Pass MemoryReuse();
 **关键算法**：
 
 - `LifetimeAnalyzer` 遍历完整 IR 树计算变量生命周期（包括嵌套控制流）
-- `AnalyzeAllocationLifetimes` 构建 MemRef 共享组和生命周期区间
+- `AnalyzeAllocationLifetimes` 构建生命周期区间，并在 `LifetimeAnalysisResult::var_sharing_groups` 中为每个共享的
+  MemRef 基址保存一份按定义顺序排列的成员列表。首个定义代表整个组，后续写入产生的约束也归到该代表变量。
+  C++ 调用方通过 `FindMembers` 借用列表，或通过 `RepresentativeOrSelf` 获取代表变量。未共享的变量没有列表，
+  代表变量是它自身。使用返回值时须确保分析结果和输入变量仍然有效。移动或替换分析结果后须重新查询。
 - `IdentifyReuseOpportunities` 查找复用候选，在已知容量溢出时重试对齐子区间放置，并记录每个成员的 placement offset
 - `ApplyMemRefSharing` 通过 `MemRefSharingMutator` 更新 MemRef 指针
 - `TopDownRetargeter::CoalesceAccumulatorIfPhis` 通过把失效分支的 seed 重定向到就地累加器缓冲区，合并被剥离的循环携带累加器 `if`-phi，使 `YieldFixupMutator` 不再产生非法的 `acc→acc tile.move`（见算法步骤 5）

@@ -435,7 +435,12 @@ Pass MemoryReuse();
 **Key algorithms**:
 
 - `LifetimeAnalyzer` walks the full IR tree to compute variable lifetimes (including nested control flow)
-- `AnalyzeAllocationLifetimes` builds MemRef sharing groups and lifetime intervals
+- `AnalyzeAllocationLifetimes` builds lifetime intervals and keeps one ordered list per shared
+  MemRef base in `LifetimeAnalysisResult::var_sharing_groups`. The first definition represents
+  the group, including restrictions from later writers. C++ callers use `FindMembers` to borrow
+  the list or `RepresentativeOrSelf` to get its representative. An unshared variable has no list
+  and represents itself. Keep the owner and input variable alive and repeat lookups after moving
+  or replacing the result.
 - `IdentifyReuseOpportunities` finds reuse candidates, retries with aligned subrange placement on a known-capacity overflow, and records each member's placement offset
 - `ApplyMemRefSharing` updates MemRef pointers via `MemRefSharingMutator`
 - `TopDownRetargeter::CoalesceAccumulatorIfPhis` coalesces peeled loop-carried accumulator `if`-phis by retargeting the dead-branch seed onto the in-place accumulator buffer, so `YieldFixupMutator` never emits an illegal `acc→acc tile.move` (see Algorithm step 5)

@@ -9,12 +9,14 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 
+#include <algorithm>
 #include <cassert>
 #include <cstdint>
 #include <exception>
 #include <iostream>
 #include <memory>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -30,11 +32,13 @@
 #include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/span.h"
 #include "pypto/ir/stmt.h"
+#include "pypto/ir/transforms/dsa/allocation_plan.h"
 #include "pypto/ir/transforms/utils/allocation_constraint_analysis.h"
 #include "pypto/ir/transforms/utils/attrs.h"
 #include "pypto/ir/transforms/utils/lifetime_analysis.h"
 #include "pypto/ir/type.h"
 #include "src/codegen/pto/pto_tile_storage_plan.h"
+#include "src/ir/transforms/memory_reuse/internal.h"
 
 namespace {
 namespace ir = pypto::ir;
@@ -73,6 +77,28 @@ ir::Function Function(std::vector<ir::StmtPtr> stmts, const std::vector<ir::VarP
                       std::make_shared<ir::SeqStmts>(std::move(stmts), span), span);
 }
 
+// The fallback borrows its argument, while a shared list and its first member borrow the owner.
+// Test the overload set without ever dereferencing a pointer after destruction.
+using Groups = ir::AllocationSharingGroups;
+template <typename Owner, typename = void>
+struct CanBorrowMembers : std::false_type {};
+template <typename Owner>
+struct CanBorrowMembers<
+    Owner, std::void_t<decltype(std::declval<Owner>().FindMembers(std::declval<const ir::VarPtr&>()))>>
+    : std::true_type {};
+
+template <typename Owner, typename Arg = const ir::VarPtr&, typename = void>
+struct CanBorrowRepresentative : std::false_type {};
+template <typename Owner, typename Arg>
+struct CanBorrowRepresentative<
+    Owner, Arg, std::void_t<decltype(std::declval<Owner>().RepresentativeOrSelf(std::declval<Arg>()))>>
+    : std::true_type {};
+
+static_assert(CanBorrowMembers<const Groups&>::value && CanBorrowRepresentative<const Groups&>::value);
+static_assert(!CanBorrowMembers<Groups&&>::value && !CanBorrowMembers<const Groups&&>::value);
+static_assert(!CanBorrowRepresentative<Groups&&>::value && !CanBorrowRepresentative<const Groups&&>::value);
+static_assert(!CanBorrowRepresentative<const Groups&, ir::VarPtr&&>::value);
+
 void CheckSharingGroups() {
   // Interleave equal-sized groups. Intervals and members follow definition
   // order even if the two allocation bases are ordered differently.
@@ -108,21 +134,94 @@ void CheckSharingGroups() {
   assert(others && others == groups.FindMembers(last_b));
   assert(*others == std::vector<ir::VarPtr>({second, last_b}));
 
-  // Each lookup must return the very same list, even after copying a result.
-  // Check the actual producer rather than constructing the index by hand.
-  for (size_t n = 2; n <= 256; n *= 2) {
-    std::vector<ir::VarPtr> aliases;
-    for (size_t i = 0; i < n; ++i) aliases.push_back(Var("alias" + std::to_string(i), a));
-    auto kernel = std::make_shared<ir::Function>(Function({}, aliases));
-    const auto original = ir::AnalyzeAllocationLifetimes(kernel);
-    const auto copy = original.var_sharing_groups;
-    const auto* shared = copy.FindMembers(aliases.front());
-    assert(shared && *shared == aliases);
-    for (const auto& alias : aliases) assert(copy.FindMembers(alias) == shared);
-    assert(copy.FindMembers(first) == nullptr);
-  }
   const ir::AllocationSharingGroups empty;
   assert(!empty.FindMembers(first) && empty.RepresentativeOrSelf(first) == first.get());
+}
+
+void CheckSharingGroupLifetime() {
+  for (int n : {2, 3, 4, 7, 8, 16, 32, 64, 128, 130, 131, 256}) {
+    Groups survivor;
+    std::weak_ptr<const ir::Var> witness;
+    {
+      auto tile = Tile(Storage("shared"));
+      std::vector<ir::VarPtr> aliases;
+      for (int i = 0; i < n; ++i) aliases.push_back(Var("alias" + std::to_string(i), tile));
+      witness = aliases.back();
+      auto kernel = std::make_shared<ir::Function>(Function({}, aliases));
+      const auto original = ir::AnalyzeAllocationLifetimes(kernel);
+      auto copy = original;
+      const auto* shared = copy.var_sharing_groups.FindMembers(aliases.front());
+      assert(shared && *shared == aliases);
+      assert(shared != original.var_sharing_groups.FindMembers(aliases.front()));
+      survivor = std::move(copy.var_sharing_groups);
+    }
+    // The function, input variables and original analysis are gone. Only the moved copy owns the list.
+    {
+      const auto last = witness.lock();
+      assert(last);
+      const auto* members = survivor.FindMembers(last);
+      assert(members && members->size() == static_cast<size_t>(n));
+      for (const auto& alias : *members) {
+        assert(survivor.FindMembers(alias) == members);
+        assert(survivor.RepresentativeOrSelf(alias) == members->front().get());
+      }
+    }
+    survivor = Groups{};
+    assert(witness.expired());
+  }
+}
+
+void CheckSharingGroupValidation() {
+  auto tile = Tile(Storage("shared"));
+  auto a = Var("a", tile);
+  auto b = Var("b", tile);
+  auto c = Var("c", tile);
+  auto expect_failure = [](std::vector<std::vector<ir::VarPtr>> lists, const char* message) {
+    try {
+      const Groups invalid(std::move(lists));
+      assert(false && "invalid allocation sharing group was accepted");
+    } catch (const pypto::InternalError& error) {
+      assert(std::string(error.what()).find(message) != std::string::npos);
+    }
+  };
+  expect_failure({{a, b}, {b, c}}, "Variable b belongs to multiple allocation sharing groups");
+  expect_failure({{a, nullptr}}, "Null allocation sharing group member");
+
+  // A repeated occurrence in the same list still has one unambiguous representative.
+  const Groups valid(std::vector<std::vector<ir::VarPtr>>{{a, b, b}});
+  assert(valid.RepresentativeOrSelf(b) == a.get());
+  assert(valid.FindMembers(b) == valid.FindMembers(a));
+  assert(valid.FindMembers(c) == nullptr && valid.RepresentativeOrSelf(c) == c.get());
+}
+
+void CheckLateWriterPlacement() {
+  auto input = Var("input", Tile(Storage("source")));
+  auto output = Tile(Storage("output"));
+  auto first = Var("first", output);
+  auto last = Var("last", output);
+  auto kernel = std::make_shared<ir::Function>(
+      Function({Assign(last, Call("tile.move", output, {input}))}, {input, first}));
+  const auto analysis = ir::AnalyzeAllocationLifetimes(kernel);
+  const auto constraints = ir::AnalyzeAllocationConstraints(kernel, analysis, "MemoryReuse");
+  auto pack = [&](const ir::memory_reuse::ForbidAliasMap& forbidden) {
+    return ir::memory_reuse::IdentifyReuseOpportunities(
+        analysis.lifetimes, constraints.target_hazard_inputs, forbidden, analysis.phi_family_ids,
+        analysis.var_sharing_groups, analysis.var_liveness, analysis.pipeline_membership,
+        analysis.pipeline_load_tiles, analysis.subrange_unsafe_groups, {},
+        constraints.declared_allocation_bases, kernel, nullptr, constraints.remote_allocation_bases);
+  };
+  // Both intervals touch at the move. Without the late writer's restriction the packer would reuse input.
+  assert(pack(constraints.forbid_alias).empty());
+  assert(pack({}).size() == 1);
+
+  const auto plan = ir::dsa_adapter::BuildDsaAllocationPlan(kernel);
+  assert(plan.intervals.size() == 2 && plan.intervals[0].variable == input &&
+         plan.intervals[1].variable == first);
+  assert(plan.separations.size() == 1);
+  const auto& pair = plan.separations.front();
+  assert(pair.first == 0 && pair.second == 1);
+  assert(std::find(pair.reasons.begin(), pair.reasons.end(),
+                   ir::dsa_adapter::AllocationSeparationReason::SemanticNoAlias) != pair.reasons.end());
 }
 
 void CheckGroupsAndPhi() {
@@ -279,6 +378,9 @@ void CheckValidation() {
 int main() {
   try {
     CheckSharingGroups();
+    CheckSharingGroupLifetime();
+    CheckSharingGroupValidation();
+    CheckLateWriterPlacement();
     CheckGroupsAndPhi();
     CheckBodyFacts();
     CheckValidation();

@@ -47,18 +47,25 @@ struct LifetimeInterval {
 class AllocationSharingGroups {
  public:
   AllocationSharingGroups() = default;
+  /// Supply lists grouped by MemRef base. Each variable may belong to only one retained list.
   explicit AllocationSharingGroups(std::vector<std::vector<VarPtr>> groups);
 
-  /// Returns a borrowed list for the lifetime of this result, or nullptr for an unshared variable.
-  [[nodiscard]] const std::vector<VarPtr>* FindMembers(const VarPtr& var) const {
+  /// Borrow this owner's list, or nullptr for an unshared variable. Look up again after moving
+  /// or replacing the owner. A temporary owner would destroy the list at the end of the expression.
+  [[nodiscard]] const std::vector<VarPtr>* FindMembers(const VarPtr& var) const& {
     const auto it = group_ids_.find(var.get());
     return it == group_ids_.end() ? nullptr : &groups_[it->second];
   }
 
-  [[nodiscard]] const Var* RepresentativeOrSelf(const VarPtr& var) const {
+  const std::vector<VarPtr>* FindMembers(const VarPtr&) const&& = delete;
+
+  /// Borrow the first member from the group or, for an unshared variable, from the caller's VarPtr.
+  [[nodiscard]] const Var* RepresentativeOrSelf(const VarPtr& var) const& {
     const auto* members = FindMembers(var);
     return members ? members->front().get() : var.get();
   }
+  const Var* RepresentativeOrSelf(const VarPtr&) const&& = delete;
+  const Var* RepresentativeOrSelf(const VarPtr&&) const& = delete;
 
  private:
   // The lists own the variables. Numeric IDs keep copies and moves independent of vector addresses.
