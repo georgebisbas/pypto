@@ -297,13 +297,9 @@ class ForbidAliasCollector : public IRVisitor {
   // also viewed/reshaped elsewhere) would never be looked up. Forbidden input
   // *values* need no such mapping: enforcement compares physical MemRef bases,
   // which every group member already shares.
-  ForbidAliasCollector(const std::map<VarPtr, std::vector<VarPtr>>& sharing_groups,
-                       const BufferViewAnalysis* views, const StmtPtr& body)
-      : views_(views), tuples_(body) {
-    for (const auto& [var, group] : sharing_groups) {
-      if (!group.empty()) member_to_rep_[var.get()] = group[0].get();
-    }
-  }
+  ForbidAliasCollector(const AllocationSharingGroups& sharing_groups, const BufferViewAnalysis* views,
+                       const StmtPtr& body)
+      : views_(views), tuples_(body), sharing_groups_(sharing_groups) {}
 
   void VisitStmt_(const AssignStmtPtr& op) override {
     // Multi-result calls are assigned to a tuple temporary and unpacked by
@@ -401,9 +397,7 @@ class ForbidAliasCollector : public IRVisitor {
       return;
     }
     if (!As<TileType>(output->GetType())) return;
-    const auto rep_it = member_to_rep_.find(output.get());
-    const Var* out_key = rep_it != member_to_rep_.end() ? rep_it->second : output.get();
-    auto& recorded = forbidden_[out_key];
+    auto& recorded = forbidden_[sharing_groups_.RepresentativeOrSelf(output)];
     recorded.insert(recorded.end(), forbidden_inputs.begin(), forbidden_inputs.end());
   }
 
@@ -411,7 +405,7 @@ class ForbidAliasCollector : public IRVisitor {
   const BufferViewAnalysis* views_;
   BufferTupleResults tuples_;
   std::map<const Var*, std::vector<VarPtr>> tuple_forbidden_;
-  std::map<const Var*, const Var*> member_to_rep_;  ///< sharing-group member -> representative
+  const AllocationSharingGroups& sharing_groups_;
 };
 
 /// Prove the deliberately small storage-only retirement subset in one walk.
@@ -1611,11 +1605,9 @@ std::set<const Var*> CollectRemoteAllocBases(const StmtPtr& body, const Span& sp
   return remote_bases;
 }
 
-// Share the registry/backend access facts without requiring the lifetime
-// analyzer's per-member copies of complete alias groups. An empty group map
-// retains individual output keys, which selection planning folds by base.
-void CollectAccessConstraints(const FunctionPtr& func,
-                              const std::map<VarPtr, std::vector<VarPtr>>& sharing_groups,
+// Selection planning passes an empty index to keep individual output keys
+// until it folds them by allocation base.
+void CollectAccessConstraints(const FunctionPtr& func, const AllocationSharingGroups& sharing_groups,
                               AllocationConstraintAnalysis& result) {
   result.needs_load_tpop_hazard_guard = NeedsLoadTpopHazardGuard(func);
   if (result.needs_load_tpop_hazard_guard) {

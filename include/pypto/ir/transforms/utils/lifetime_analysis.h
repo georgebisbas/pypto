@@ -12,6 +12,7 @@
 #ifndef PYPTO_IR_TRANSFORMS_UTILS_LIFETIME_ANALYSIS_H_
 #define PYPTO_IR_TRANSFORMS_UTILS_LIFETIME_ANALYSIS_H_
 
+#include <cstddef>
 #include <cstdint>
 #include <map>
 #include <set>
@@ -41,12 +42,36 @@ struct LifetimeInterval {
   uint64_t size;
 };
 
+/// Members of each shared MemRef in definition order. The first member
+/// represents the whole allocation. Singletons need no index entry.
+class AllocationSharingGroups {
+ public:
+  AllocationSharingGroups() = default;
+  explicit AllocationSharingGroups(std::vector<std::vector<VarPtr>> groups);
+
+  /// Returns a borrowed list for the lifetime of this result, or nullptr for an unshared variable.
+  [[nodiscard]] const std::vector<VarPtr>* FindMembers(const VarPtr& var) const {
+    const auto it = group_ids_.find(var.get());
+    return it == group_ids_.end() ? nullptr : &groups_[it->second];
+  }
+
+  [[nodiscard]] const Var* RepresentativeOrSelf(const VarPtr& var) const {
+    const auto* members = FindMembers(var);
+    return members ? members->front().get() : var.get();
+  }
+
+ private:
+  // The lists own the variables. Numeric IDs keep copies and moves independent of vector addresses.
+  std::vector<std::vector<VarPtr>> groups_;
+  std::map<const Var*, size_t> group_ids_;
+};
+
 /**
  * @brief Shared result of allocation-lifetime analysis.
  */
 struct LifetimeAnalysisResult {
   std::vector<LifetimeInterval> lifetimes;
-  std::map<VarPtr, std::vector<VarPtr>> var_sharing_groups;
+  AllocationSharingGroups var_sharing_groups;
   std::map<const Var*, std::set<int>> phi_family_ids;
   std::map<const Var*, std::pair<int, int>> var_liveness;
   std::map<const Var*, std::vector<std::pair<int32_t, int32_t>>> pipeline_membership;

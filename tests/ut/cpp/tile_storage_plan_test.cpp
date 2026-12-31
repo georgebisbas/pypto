@@ -30,7 +30,9 @@
 #include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/span.h"
 #include "pypto/ir/stmt.h"
+#include "pypto/ir/transforms/utils/allocation_constraint_analysis.h"
 #include "pypto/ir/transforms/utils/attrs.h"
+#include "pypto/ir/transforms/utils/lifetime_analysis.h"
 #include "pypto/ir/type.h"
 #include "src/codegen/pto/pto_tile_storage_plan.h"
 
@@ -69,6 +71,58 @@ ir::Function Function(std::vector<ir::StmtPtr> stmts, const std::vector<ir::VarP
   return ir::Function("kernel", params,
                       std::vector<ir::ParamDirection>(params.size(), ir::ParamDirection::In), {},
                       std::make_shared<ir::SeqStmts>(std::move(stmts), span), span);
+}
+
+void CheckSharingGroups() {
+  // Interleave equal-sized groups. Intervals and members follow definition
+  // order even if the two allocation bases are ordered differently.
+  auto a = Tile(Storage("a"));
+  auto b = Tile(Storage("b"));
+  auto first = Var("first", a);
+  auto second = Var("second", b);
+  auto single = Var("single", Tile(Storage("single")));
+  auto last_a = Var("last_a", a);
+  auto last_b = Var("last_b", b);
+  auto function = std::make_shared<ir::Function>(Function(
+      {Assign(last_a, first), Assign(last_b, Call("tile.move", b, {single}))}, {first, second, single}));
+  auto analysis = ir::AnalyzeAllocationLifetimes(function);
+  assert(analysis.lifetimes.size() == 3);
+  assert(analysis.lifetimes[0].variable == first);
+  assert(analysis.lifetimes[1].variable == second);
+  assert(analysis.lifetimes[2].variable == single);
+
+  // Only the final member has a non-inplace-safe writer. Packing looks up
+  // the prohibition on the representative, even for that later definition.
+  const auto constraints = ir::AnalyzeAllocationConstraints(function, analysis, "MemoryReuse");
+  assert(constraints.forbid_alias.at(second.get()) == std::vector<ir::VarPtr>{single});
+  assert(!constraints.forbid_alias.count(last_b.get()));
+
+  auto groups = std::move(analysis.var_sharing_groups);
+  assert(groups.FindMembers(single) == nullptr);
+  assert(groups.RepresentativeOrSelf(single) == single.get());
+  assert(groups.RepresentativeOrSelf(last_b) == second.get());
+  const auto* members = groups.FindMembers(first);
+  assert(members && members == groups.FindMembers(last_a));
+  assert(*members == std::vector<ir::VarPtr>({first, last_a}));
+  const auto* others = groups.FindMembers(second);
+  assert(others && others == groups.FindMembers(last_b));
+  assert(*others == std::vector<ir::VarPtr>({second, last_b}));
+
+  // Each lookup must return the very same list, even after copying a result.
+  // Check the actual producer rather than constructing the index by hand.
+  for (size_t n = 2; n <= 256; n *= 2) {
+    std::vector<ir::VarPtr> aliases;
+    for (size_t i = 0; i < n; ++i) aliases.push_back(Var("alias" + std::to_string(i), a));
+    auto kernel = std::make_shared<ir::Function>(Function({}, aliases));
+    const auto original = ir::AnalyzeAllocationLifetimes(kernel);
+    const auto copy = original.var_sharing_groups;
+    const auto* shared = copy.FindMembers(aliases.front());
+    assert(shared && *shared == aliases);
+    for (const auto& alias : aliases) assert(copy.FindMembers(alias) == shared);
+    assert(copy.FindMembers(first) == nullptr);
+  }
+  const ir::AllocationSharingGroups empty;
+  assert(!empty.FindMembers(first) && empty.RepresentativeOrSelf(first) == first.get());
 }
 
 void CheckGroupsAndPhi() {
@@ -224,6 +278,7 @@ void CheckValidation() {
 
 int main() {
   try {
+    CheckSharingGroups();
     CheckGroupsAndPhi();
     CheckBodyFacts();
     CheckValidation();

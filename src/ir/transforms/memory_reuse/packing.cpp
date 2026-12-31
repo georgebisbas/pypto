@@ -234,7 +234,7 @@ Span PipelineDiagnosticSpan(const PipelineOriginSet& origins, const FunctionPtr&
 ReuseMap IdentifyReuseOpportunities(
     const std::vector<LifetimeInterval>& lifetimes, const HazardInputs& hazard,
     const ForbidAliasMap& forbid_alias, const std::map<const Var*, std::set<int>>& phi_family_ids,
-    const std::map<VarPtr, std::vector<VarPtr>>& sharing_groups,
+    const AllocationSharingGroups& sharing_groups,
     const std::map<const Var*, std::pair<int, int>>& var_liveness,
     const std::map<const Var*, std::vector<std::pair<int32_t, int32_t>>>& pipeline_membership,
     const std::set<const Var*>& pipeline_load_tiles, const std::set<const Var*>& subrange_unsafe_groups,
@@ -284,12 +284,6 @@ ReuseMap IdentifyReuseOpportunities(
     }
   }
 
-  // Members of a sharing group (the vars that already physically share one base).
-  // Returns a pointer (or nullptr) to avoid copying the vector in the O(M^2) loop.
-  auto group_members = [&sharing_groups](const VarPtr& rep) -> const std::vector<VarPtr>* {
-    auto it = sharing_groups.find(rep);
-    return it != sharing_groups.end() ? &it->second : nullptr;
-  };
   auto ids_intersect = [](const std::set<int>& x, const std::set<int>& y) {
     auto ix = x.begin();
     auto iy = y.begin();
@@ -329,8 +323,8 @@ ReuseMap IdentifyReuseOpportunities(
   // branch-local alias of an outside-live buffer (e.g. `result = seed` aliasing
   // a `seed` that overlaps the sibling branch).
   auto overlap_blocks_sharing = [&](const LifetimeInterval& a, const LifetimeInterval& b) {
-    const auto* ga = group_members(a.variable);
-    const auto* gb = group_members(b.variable);
+    const auto* ga = sharing_groups.FindMembers(a.variable);
+    const auto* gb = sharing_groups.FindMembers(b.variable);
     const std::vector<VarPtr> sa = ga ? std::vector<VarPtr>{} : std::vector<VarPtr>{a.variable};
     const std::vector<VarPtr> sb = gb ? std::vector<VarPtr>{} : std::vector<VarPtr>{b.variable};
     bool family_pair = false;
@@ -654,7 +648,7 @@ ReuseMap IdentifyReuseOpportunities(
       const auto root_offset = As<ConstInt>((*root_memref)->byte_offset_);
       if (!root_offset || root_offset->value_ < 0) continue;
       bool eligible = true;
-      const auto* members = group_members(lifetimes[idx].variable);
+      const auto* members = sharing_groups.FindMembers(lifetimes[idx].variable);
       const std::vector<VarPtr> singleton =
           members ? std::vector<VarPtr>{} : std::vector<VarPtr>{lifetimes[idx].variable};
       for (const VarPtr& member : (members ? *members : singleton)) {
@@ -1001,13 +995,12 @@ ReuseMap IdentifyReuseOpportunities(
  * @brief Apply MemRef sharing to the statement tree
  */
 StmtPtr ApplyMemRefSharing(const StmtPtr& stmt, const ReuseMap& reuse_map,
-                           const std::map<VarPtr, std::vector<VarPtr>>& var_sharing_groups) {
+                           const AllocationSharingGroups& var_sharing_groups) {
   const auto allocation_sizes = memref_collectors::CollectAllocSizes(stmt);
   // Custom IRMutator for MemRef sharing
   class MemRefSharingMutator : public IRMutator {
    public:
-    explicit MemRefSharingMutator(const ReuseMap& reuse_map,
-                                  const std::map<VarPtr, std::vector<VarPtr>>& sharing_groups,
+    explicit MemRefSharingMutator(const ReuseMap& reuse_map, const AllocationSharingGroups& sharing_groups,
                                   const std::map<const Var*, uint64_t>& allocation_sizes)
         : reuse_map_(reuse_map), sharing_groups_(sharing_groups), allocation_sizes_(allocation_sizes) {}
 
@@ -1117,9 +1110,8 @@ StmtPtr ApplyMemRefSharing(const StmtPtr& stmt, const ReuseMap& reuse_map,
 
         // CRITICAL: If this variable shares MemRef with others (view operations),
         // we need to update ALL of them to use the new MemRef
-        if (sharing_groups_.count(op->var_)) {
-          const auto& sharing_group = sharing_groups_.at(op->var_);
-          for (const auto& shared_var : sharing_group) {
+        if (const auto* members = sharing_groups_.FindMembers(op->var_)) {
+          for (const auto& shared_var : *members) {
             if (shared_var != op->var_) {
               // Create new Var for shared variable with same reused MemRef
               auto shared_tile_type = As<TileType>(shared_var->GetType());
@@ -1160,7 +1152,7 @@ StmtPtr ApplyMemRefSharing(const StmtPtr& stmt, const ReuseMap& reuse_map,
 
    private:
     const ReuseMap& reuse_map_;
-    const std::map<VarPtr, std::vector<VarPtr>>& sharing_groups_;  // var -> sharing group
+    const AllocationSharingGroups& sharing_groups_;
     const std::map<const Var*, uint64_t>& allocation_sizes_;
     // Maps old variable objects to new variable objects (with reused MemRef)
     // This is needed because IR nodes are immutable, so we create new Var objects

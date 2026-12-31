@@ -43,6 +43,17 @@
 
 namespace pypto {
 namespace ir {
+
+AllocationSharingGroups::AllocationSharingGroups(std::vector<std::vector<VarPtr>> groups) {
+  for (auto& group : groups) {
+    if (group.size() < 2) continue;
+    LOG_DEBUG << "MemRef sharing group: " << group.size() << " variables share same MemRef";
+    const size_t id = groups_.size();
+    for (const auto& member : group) group_ids_.emplace(member.get(), id);
+    groups_.push_back(std::move(group));
+  }
+}
+
 namespace {
 
 /**
@@ -450,29 +461,20 @@ LifetimeAnalysisResult AnalyzeAllocationLifetimesImpl(const StmtPtr& func_body,
     collect_reserved_base(func_body);
   }
 
-  // Step 2: Build MemRef sharing groups (keyed by base_ Ptr identity)
-  std::map<const Var*, std::vector<VarPtr>> memref_groups;
+  // Step 2: Assign groups on first definition so that both interval order and
+  // each group's representative are independent of MemRef pointer order.
+  std::map<const Var*, size_t> base_to_group;
+  std::vector<std::vector<VarPtr>> memref_groups;
   for (const auto& var : result.ordered_defs) {
     auto tile_type = As<TileType>(var->GetType());
-    if (tile_type && tile_type->memref_.has_value()) {
-      const Var* base_ptr = tile_type->memref_.value()->base_.get();
-      memref_groups[base_ptr].push_back(var);
-    }
+    if (!tile_type || !tile_type->memref_.has_value()) continue;
+    const Var* base = tile_type->memref_.value()->base_.get();
+    const auto [it, inserted] = base_to_group.emplace(base, memref_groups.size());
+    if (inserted) memref_groups.emplace_back();
+    memref_groups[it->second].push_back(var);
   }
 
-  std::map<VarPtr, std::vector<VarPtr>> var_sharing_groups;
-  for (const auto& [base_ptr, vars] : memref_groups) {
-    if (vars.size() > 1) {
-      for (const auto& var : vars) {
-        var_sharing_groups[var] = vars;
-      }
-      LOG_DEBUG << "MemRef sharing group: " << vars.size() << " variables share same MemRef";
-    }
-  }
-
-  // Step 3: Compute lifetime intervals (with MemRef sharing group merging)
-  std::set<VarPtr> processed_vars;
-
+  // Step 3: Compute one interval per group.
   // Pipeline-stage membership per interval representative (parsed once from the
   // defining Call's pipeline_membership attr, set by LowerPipelineLoops), plus
   // the subset whose defining op is a load (vs compute).
@@ -480,23 +482,12 @@ LifetimeAnalysisResult AnalyzeAllocationLifetimesImpl(const StmtPtr& func_body,
   std::set<const Var*> pipeline_load_tiles;
   std::set<const Var*> subrange_unsafe_groups;
 
-  for (const auto& var : result.ordered_defs) {
-    if (processed_vars.count(var)) {
-      continue;
-    }
-
-    auto tile_type = As<TileType>(var->GetType());
-    if (!tile_type || !tile_type->memref_.has_value()) {
-      continue;
-    }
-
-    if (reserved.count((*tile_type->memref_)->base_.get())) continue;
-    std::vector<VarPtr> sharing_group;
-    if (var_sharing_groups.count(var)) {
-      sharing_group = var_sharing_groups[var];
-    } else {
-      sharing_group = {var};
-    }
+  for (const auto& sharing_group : memref_groups) {
+    const auto representative_tile_type = GetTileTypeWithMemRef(sharing_group.front()->GetType());
+    INTERNAL_CHECK_SPAN(representative_tile_type != nullptr, sharing_group.front()->span_)
+        << "Expected TileType for reuse interval";
+    const Var* base = GetDefinedMemRef(representative_tile_type)->base_.get();
+    if (reserved.count(base)) continue;
 
     // Compute MERGED lifetime for all variables in the sharing group
     int min_def_point = INT_MAX;
@@ -519,9 +510,6 @@ LifetimeAnalysisResult AnalyzeAllocationLifetimesImpl(const StmtPtr& func_body,
     interval.variable = sharing_group[0];
     interval.def_point = min_def_point;
     interval.last_use_point = max_last_use;
-    auto representative_tile_type = As<TileType>(sharing_group[0]->GetType());
-    INTERNAL_CHECK_SPAN(representative_tile_type != nullptr, sharing_group[0]->span_)
-        << "Expected TileType for reuse interval";
     auto memory_space = representative_tile_type->GetMemorySpace();
     INTERNAL_CHECK_SPAN(memory_space.has_value(), sharing_group[0]->span_)
         << "TileType with MemRef must have memory_space for reuse analysis";
@@ -531,7 +519,6 @@ LifetimeAnalysisResult AnalyzeAllocationLifetimesImpl(const StmtPtr& func_body,
     // each slot's window size and from the author's pinned ownership contract.
     // Pinned and shared single-slot allocations also carry authoritative alloc
     // sizes that may exceed any single local member window.
-    const Var* base = GetDefinedMemRef(representative_tile_type)->base_.get();
     if (has_slots || reserved_capacity_bases.count(base) > 0) {
       const auto capacity = allocation_sizes.find(base);
       if (capacity != allocation_sizes.end()) interval.size = std::max(interval.size, capacity->second);
@@ -584,10 +571,6 @@ LifetimeAnalysisResult AnalyzeAllocationLifetimesImpl(const StmtPtr& func_body,
       }
     }
 
-    for (const auto& group_var : sharing_group) {
-      processed_vars.insert(group_var);
-    }
-
     LOG_DEBUG << "Lifetime for sharing group (representative: " << sharing_group[0]->name_hint_
               << ", size: " << sharing_group.size() << "): [" << min_def_point << ", " << max_last_use << "]"
               << " space=" << static_cast<int>(interval.memory_space) << " size=" << interval.size;
@@ -601,8 +584,8 @@ LifetimeAnalysisResult AnalyzeAllocationLifetimesImpl(const StmtPtr& func_body,
     var_liveness[var.get()] = {def_point, last_use};
   }
 
-  return {lifetimes,
-          var_sharing_groups,
+  return {std::move(lifetimes),
+          AllocationSharingGroups(std::move(memref_groups)),
           std::move(result.phi_family_ids),
           std::move(var_liveness),
           std::move(pipeline_membership),

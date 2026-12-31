@@ -55,9 +55,8 @@ AllocationPlan BuildDsaAllocationPlan(const FunctionPtr& func) {
   // the representative tile.
   for (LifetimeInterval& interval : plan.intervals) {
     uint64_t allocation_size = interval.size;
-    const auto sharing = analysis.var_sharing_groups.find(interval.variable);
-    if (sharing != analysis.var_sharing_groups.end()) {
-      for (const VarPtr& member : sharing->second) {
+    if (const auto* members = analysis.var_sharing_groups.FindMembers(interval.variable)) {
+      for (const VarPtr& member : *members) {
         const auto tile_type = As<TileType>(member->GetType());
         INTERNAL_CHECK_SPAN(tile_type != nullptr && tile_type->memref_.has_value(), member->span_)
             << "Expected every allocation sharing-group member to carry a MemRef";
